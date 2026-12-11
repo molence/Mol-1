@@ -264,7 +264,19 @@ Third-party attributions and license information are provided in [THIRD_PARTY_NO
 
 ## Citation
 
-Coming soon :)
+We’d love to see what you do with Mol-1! If it makes its way into your research, please cite our work as follows:
+
+```bibtex
+@article{molence2026mol1,
+  title={Mol-1: Open Frontier Biomolecular Intelligence}, 
+  author={Molence Research Team},
+  year={2026},
+  eprint={2612.08103},
+  archivePrefix={arXiv},
+  primaryClass={q-bio.QM},
+  url={https://arxiv.org/abs/2612.08103}, 
+}
+```
 
 ## Contributing
 
