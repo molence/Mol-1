@@ -456,6 +456,32 @@ class MolTrainer(object):
             }
             torch.save(checkpoint, path)
             self.print(f"Saved checkpoint to {path}")
+            self.prune_checkpoints()
+
+    def prune_checkpoints(self) -> None:
+        """Keep only the newest `keep_last_checkpoints` of each series.
+
+        AFTER the save, not before, so a run never drops below the retention
+        count: if the new file fails to write, the old ones are still there
+        to resume from.
+
+        Nothing used to delete a checkpoint. At 6.9 GB each and an interval
+        of 100 steps that is 69 GB per thousand steps -- xid 460 left 188 GB
+        in 29 files, and a 100k-step run would need ~6.9 TB. The failure is
+        not a clean "disk full": on 2026-12-12 xid 462 hit `ENOSPC` while
+        writing, left a 5.24 GB file where 6.93 GB was expected, and died on
+        the NEXT resume with `PytorchStreamReader failed reading zip
+        archive` -- a corrupt checkpoint that announced itself only once it
+        was needed.
+
+        Rank 0 only, because only rank 0 writes. Reached from
+        `save_checkpoint`, which is already inside that guard.
+        """
+        from dfutils.resource import prune_checkpoints as _prune
+
+        keep = int(self.configs.get("keep_last_checkpoints", 0) or 0)
+        for path in _prune(self.checkpoint_dir, keep=keep):
+            self.print(f"Pruned checkpoint {path}")
 
     def try_load_checkpoint(self) -> None:
         """

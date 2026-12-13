@@ -557,3 +557,111 @@ class TestTheFitIsScopedToTheDesignedChains:
         feat.pop("asym_id")
         assert int(maybe_design_rmsd(pred_d, feat, label)[
             f"{DESIGN_PREFIX}n_context_chains"]) == 0
+
+
+class TestThePieceCounts:
+    """`chain_pieces` and `span_pieces`: is the fit answerable at all?
+
+    The fit is ONE rigid superposition. A chain delivered to the model in
+    several disjoint segments cannot be explained by one, so a large
+    `rmsd_context` is ambiguous between a model that cannot fold and a
+    question with no answer. Measured on 200 protenix `generate` draws,
+    56% of designing samples arrive with the designed chain in two pieces
+    or more -- so the ambiguity is the common case, not a corner.
+
+    These counts are diagnostics only: they must never move the RMSD.
+    """
+
+    @staticmethod
+    def _call(residue_index, asym=None, design_mask=None):
+        true, a2t, dm, cm, rep = _fixture()
+        if design_mask is not None:
+            dm = design_mask
+        return design_rmsd(
+            pred_coords=true.clone(), true_coords=true, coordinate_mask=cm,
+            atom_to_token_idx=a2t, design_mask=dm, rep_atom_mask=rep,
+            asym_id=asym, residue_index=residue_index,
+        )
+
+    def test_a_whole_chain_is_one_piece(self):
+        out = self._call(torch.arange(N_TOKEN))
+        assert float(out[f"{DESIGN_PREFIX}chain_pieces"]) == 1.0
+
+    def test_a_split_chain_is_counted(self):
+        # Tokens 6-11 jump to residue 40: the crop kept two segments.
+        ridx = torch.arange(N_TOKEN)
+        ridx[6:] += 34
+        out = self._call(ridx)
+        assert float(out[f"{DESIGN_PREFIX}chain_pieces"]) == 2.0
+
+    def test_counting_does_not_disturb_the_rmsd(self):
+        # The whole point: a diagnostic that changes the measurement is
+        # worse than no diagnostic.
+        ridx = torch.arange(N_TOKEN)
+        ridx[6:] += 34
+        with_counts = self._call(ridx)
+        without = self._call(None)
+        for key in ("rmsd_designed", "rmsd_context", "rmsd_designed_ca"):
+            assert torch.allclose(with_counts[f"{DESIGN_PREFIX}{key}"],
+                                  without[f"{DESIGN_PREFIX}{key}"])
+
+    def test_without_residue_index_neither_key_appears(self):
+        out = self._call(None)
+        assert f"{DESIGN_PREFIX}chain_pieces" not in out
+        assert f"{DESIGN_PREFIX}span_pieces" not in out
+
+    def test_runs_are_counted_per_chain_not_pooled(self):
+        # Chain 0 is tokens 0-5 and carries the design; chain 1 is 6-11.
+        # Residue numbering runs 0..11 straight through, so a pooled count
+        # would see one run spanning both chains. Only chain 0 is in scope.
+        asym = torch.zeros(N_TOKEN, dtype=torch.long)
+        asym[6:] = 1
+        out = self._call(torch.arange(N_TOKEN), asym=asym)
+        assert float(out[f"{DESIGN_PREFIX}chain_pieces"]) == 1.0
+
+    def test_a_chain_not_carrying_the_design_is_not_counted(self):
+        # Shatter the antigen; the designed chain is still whole.
+        asym = torch.zeros(N_TOKEN, dtype=torch.long)
+        asym[6:] = 1
+        ridx = torch.arange(N_TOKEN)
+        ridx[7] += 20
+        ridx[9] += 40
+        out = self._call(ridx, asym=asym)
+        assert float(out[f"{DESIGN_PREFIX}chain_pieces"]) == 1.0
+
+    def test_a_repeated_residue_index_is_not_a_break(self):
+        # A modified residue or ligand is tokenised one token per ATOM, so
+        # its residue index repeats. Without the dedup those repeats read
+        # as breaks and a whole chain reports three pieces.
+        ridx = torch.tensor([0, 1, 2, 3, 4, 5, 5, 5, 6, 7, 8, 9])
+        out = self._call(ridx)
+        assert float(out[f"{DESIGN_PREFIX}chain_pieces"]) == 1.0
+
+    def test_a_contiguous_span_is_one_piece(self):
+        out = self._call(torch.arange(N_TOKEN))
+        assert float(out[f"{DESIGN_PREFIX}span_pieces"]) == 1.0
+
+    def test_a_span_straddling_a_gap_is_two(self):
+        # Designed tokens are 3, 4, 5. Push 5 away: the span is contiguous
+        # in the resolved-residue POOL it was drawn from and not in the
+        # structure -- the 39.7% case.
+        ridx = torch.arange(N_TOKEN)
+        ridx[5:] += 45
+        out = self._call(ridx)
+        assert float(out[f"{DESIGN_PREFIX}span_pieces"]) == 2.0
+
+    def test_the_counts_reach_the_adapter(self):
+        # `maybe_design_rmsd` must pass `residue_index` through; without
+        # that the keys exist but never appear in a run.
+        true, a2t, dm, cm, rep = _fixture()
+        out = maybe_design_rmsd(
+            pred_dict={"coordinate_mini": true.clone()},
+            input_feature_dict={
+                "design_mask": dm, "atom_to_token_idx": a2t,
+                "distogram_rep_atom_mask": rep,
+                "residue_index": torch.arange(N_TOKEN),
+            },
+            label_dict={"coordinate": true, "coordinate_mask": cm},
+        )
+        assert float(out[f"{DESIGN_PREFIX}chain_pieces"]) == 1.0
+        assert float(out[f"{DESIGN_PREFIX}span_pieces"]) == 1.0

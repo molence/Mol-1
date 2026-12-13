@@ -296,6 +296,16 @@ class MultiChainPermutation(object):
             pred_dict[key] = pred_dict[key].long()
             label_full_dict[key] = label_full_dict[key].long()
 
+        # A blanked chain is not interchangeable with its unblanked twin --
+        # it differs in restype, atom count, slot padding and the design
+        # mask channel -- so it gets its own entity and can only match
+        # itself. BEFORE the symmetry test below, which is what then takes
+        # the no-permutation fast path for a pair that is no longer
+        # symmetric. See `mol.design.permutation` for the measurements.
+        from mol.design.permutation import isolate_designed_chains
+
+        isolate_designed_chains(pred_dict, label_full_dict)
+
         # get original unpermuted match
         pred_mol_id = set(torch.unique(pred_dict["mol_id"]).tolist())
         label_mol_id = set(torch.unique(label_full_dict["mol_id"]).tolist())

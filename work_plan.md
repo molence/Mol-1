@@ -2494,6 +2494,39 @@ The original per-run spec is kept below for the record.
 warmup 50, EMA 0.999. Beside it, an identical run with `design_sequence = 0`.
 Hold *everything* else fixed — xid 290/292 looked like a clean A/B and was not.
 
+### Open defects, deferred deliberately (2026-12-12)
+
+Found while diagnosing the flat `design/rmsd_designed`. None is blocking a
+run; all three are recorded so they are not rediscovered.
+
+**D1 — the confidence heads score the codebook's parked slots.** `pLDDT`
+and the experimentally-resolved head are computed PER ATOM
+(`loss.py:1849-1859`, `1876`), so they include the surplus slots: the model
+is asked how accurate a duplicate atom is, and whether an atom that does
+not exist was experimentally observed. Neither question means anything.
+The distogram, PAE and PDE are unaffected -- all three select one
+representative atom per token (`loss.py:1789`, `1874`, `1886`), and a
+parked slot is never a representative. `fake_atom_mask` already exists and
+is already applied in `design_rmsd` and available to the MSE, so the fix is
+a mask on each of the two heads. Deferred because changing a loss term
+mid-run makes before/after numbers incomparable, and 462 is the run that
+has to stay comparable.
+
+**D2 — a chain-permutation refusal discards the whole crop's permutation.**
+The `raise` in `build_permuted_indice` sits inside the loop over
+`best_match`, so one chain's failure costs the symmetry correction for
+every other chain in the complex. Option A (`mol.design.permutation`)
+removes the failure that was actually firing, so this is now latent rather
+than active -- but the granularity is still wrong for any future cause.
+
+**D3 — checkpoints are never pruned.** `train.py:909-917` writes
+`<step>.pt` and nothing deletes them; each is 6.9 GB. xid 460 left **193 GB
+in 29 files**, and `checkpoint_interval=100` costs **69 GB per 1,000
+steps** -- 6.9 TB for a 100k-step run against 1.1 TB free. This is what
+killed 462 on 2026-12-12 (`OSError: [Errno 28]` from the permutation error
+dump, the first write to fail). Either keep the last N checkpoints, or
+raise the interval and accept a longer replay after a preemption.
+
 **Task 13 — Measure it with the Stage 0 harness.** Generate designs with the
 tuned model, label them with `epitope_agreement`, and re-run
 `nbs/verifier_audit.ipynb` with two cells repointed. This answers both open

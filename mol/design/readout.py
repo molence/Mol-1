@@ -123,6 +123,14 @@ THE `design/` SECTION
 
   n_designed_atoms     COUNT of atoms
   n_context_chains     COUNT of chains             0 = scoping was off
+  chain_pieces         COUNT of runs               1 = chain arrived whole
+  span_pieces          COUNT of runs               1 = span is contiguous
+
+  READ `chain_pieces` BEFORE EITHER RMSD. The fit is ONE rigid
+  superposition; a chain delivered in several disjoint segments cannot be
+  explained by one, so a large `rmsd_context` means either a model that
+  cannot fold or a question that has no answer -- and only this key says
+  which.
 
 THE ONE IDENTITY WORTH REMEMBERING
 ----------------------------------
@@ -620,6 +628,44 @@ def maybe_codebook_recovery(
         )
 
 
+def _count_pieces(
+    residue_index: torch.Tensor,
+    asym_id: Optional[torch.Tensor],
+    select: torch.Tensor,
+) -> int:
+    """How many maximal runs of consecutive residues ``select`` holds.
+
+    Counted PER CHAIN and summed. Residue numbering restarts on every
+    chain, so pooling would merge two chains' runs wherever their numbers
+    happen to abut and split one chain's run wherever they do not.
+
+    Deduplicated first. A modified residue or a ligand is tokenised one
+    token per ATOM, so its residue index repeats across those tokens and a
+    raw difference would read the repeats as breaks -- the same per-atom
+    tokenisation that `mol.design.task._design_span` has to exclude for a
+    different reason.
+
+    Args:
+        residue_index: ``[N_token]`` residue index per token.
+        asym_id: ``[N_token]`` chain per token, or None to treat the whole
+            selection as one chain.
+        select: ``[N_token]`` bool, the tokens to count over.
+
+    Returns:
+        The number of runs, 0 for an empty selection.
+    """
+    if not bool(select.any()):
+        return 0
+    chains = asym_id if asym_id is not None else torch.zeros_like(residue_index)
+    total = 0
+    for chain in torch.unique(chains[select]):
+        v = torch.unique(residue_index[select & (chains == chain)])
+        if v.numel() == 0:
+            continue
+        total += 1 if v.numel() == 1 else int((v[1:] - v[:-1] != 1).sum()) + 1
+    return total
+
+
 def design_rmsd(
     pred_coords: torch.Tensor,
     true_coords: torch.Tensor,
@@ -629,6 +675,7 @@ def design_rmsd(
     rep_atom_mask: Optional[torch.Tensor] = None,
     fake_atom_mask: Optional[torch.Tensor] = None,
     asym_id: Optional[torch.Tensor] = None,
+    residue_index: Optional[torch.Tensor] = None,
 ) -> dict[str, torch.Tensor]:
     """Designed-region RMSD over REAL atoms, measured in the framework's frame.
 
@@ -668,6 +715,32 @@ def design_rmsd(
         How many chains the fit spanned. Exists so the fallback below is
         visible: a silent switch between a one-chain and an all-chain fit
         would change what every other number means with nothing to say so.
+    ``chain_pieces``
+        How many maximal runs of consecutive residues the designed chains
+        arrive in AFTER the crop. 1 is a chain delivered whole; anything
+        more means the crop handed the model several disjoint segments and
+        then asked ONE rigid superposition to explain all of them.
+
+        This exists because `rmsd_context` on xid 450 has a median of
+        16.6 A against a context radius of gyration of 17.9 A -- which is
+        not a poor fit but no fit at all -- and the averaged logs cannot
+        say why. Measured on 200 protenix `generate` draws: 43.8% of
+        designing samples arrive in one piece, 35.6% in two, 20.5% in
+        three or more, median inter-piece gap 52 residues on the two-piece
+        cases. Per sample, this key separates "the model cannot fold this"
+        from "the fit was asked a question with no answer".
+
+    ``span_pieces``
+        The same count over the DESIGNED residues alone. 1 is the
+        contiguous span `mol.design.task._design_span` intends, and it was
+        1 on only 60.3% of those same draws. Two causes, both real: the
+        span is drawn from a pool of RESOLVED residues, so it is
+        contiguous in the filtered list and may still straddle a
+        disordered gap; and the crop can evict residues from its middle
+        afterwards. A split span means the model was asked to build a loop
+        with holes in it, and every designed-region number is then an
+        average over pieces that were never one object.
+
     ``n_designed_atoms``
         How many REAL atoms the designed numbers were averaged over.
         Without it an RMSD computed over three atoms is indistinguishable
@@ -738,6 +811,10 @@ def design_rmsd(
         asym_id: ``[N_token]`` chain index per token. Scopes the fit to the
             designed chains; see above. Optional, and its absence is
             reported rather than hidden.
+        residue_index: ``[N_token]`` residue index per token. Optional;
+            without it the two piece counts are simply not emitted. Used
+            for counting runs only -- it never touches the fit, so a run
+            whose features lack it reports exactly what it did before.
 
     Returns an empty dict when nothing was designed, when nothing survives
     the resolved mask, or when fewer than three atoms are left to fit on --
@@ -842,6 +919,25 @@ def design_rmsd(
             float(n_chains), device=pred.device),
     }
 
+    if residue_index is not None:
+        ridx = residue_index.reshape(-1).long()
+        # Guarded rather than assumed: every other input here is per ATOM
+        # and this one is per TOKEN, so a caller that passes the wrong one
+        # would otherwise index a chain mask with atom indices and emit a
+        # plausible, wrong count.
+        if ridx.shape[0] == design_mask.shape[0]:
+            chains = asym_id.reshape(-1).long() if asym_id is not None else None
+            on_designed = (
+                torch.isin(chains, torch.unique(chains[design_mask]))
+                if chains is not None
+                else torch.ones_like(ridx, dtype=torch.bool))
+            stats[f"{DESIGN_PREFIX}chain_pieces"] = torch.as_tensor(
+                float(_count_pieces(ridx, chains, on_designed)),
+                device=pred.device)
+            stats[f"{DESIGN_PREFIX}span_pieces"] = torch.as_tensor(
+                float(_count_pieces(ridx, chains, design_mask)),
+                device=pred.device)
+
     if rep_atom_mask is not None:
         # Same transform, narrower selection -- NOT a second alignment.
         # Re-fitting on the CA subset would answer a different question and
@@ -913,4 +1009,8 @@ def maybe_design_rmsd(
             # feature dict without it falls back rather than raising -- the
             # fallback is reported as `n_context_chains == 0`.
             asym_id=input_feature_dict.get("asym_id"),
+            # Counts runs of consecutive residues; see `chain_pieces`.
+            # `.get` for the same reason as the two above -- a feature
+            # dict without it loses the two counts and nothing else.
+            residue_index=input_feature_dict.get("residue_index"),
         )
