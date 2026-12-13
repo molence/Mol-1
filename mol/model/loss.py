@@ -1260,6 +1260,9 @@ class MSELoss(nn.Module):
         return loss
 
 
+from mol.design.fake_atoms import drop_fake_pairs, real_atom_mask
+
+
 def calculate_atom_bespoke_lddt(
     pred_coordinate: torch.Tensor,
     true_coordinate: torch.Tensor,
@@ -1582,6 +1585,21 @@ class MolLoss(nn.Module):
             **self.lddt_radius,
         )
 
+        # The codebook's parked slots sit ON their host atom, so they enter
+        # `distance_mask` (they inherit its `coordinate_mask`) and bring a
+        # zero-distance pair plus a duplicate of every pair the host is in.
+        # Applied to `lddt_mask` only: `distance_mask` also feeds the bond
+        # loss and the distogram label, and neither needs disturbing -- the
+        # distogram selects token representatives, which a slot never is.
+        lddt_mask = drop_fake_pairs(
+            lddt_mask,
+            real_atom_mask(
+                feat_dict,
+                enabled=self.configs.loss.get("exclude_fake_atoms", False),
+                reference=lddt_mask,
+            ),
+        )
+
         label_dict["lddt_mask"] = lddt_mask
         label_dict["distance_mask"] = distance_mask
         if (
@@ -1847,6 +1865,19 @@ class MolLoss(nn.Module):
         if all(x in pred_dict for x in ["plddt", "pde", "pae", "resolved"]):
             with torch.no_grad():
                 coord_mask = label_dict["coordinate_mask"].bool()
+                # pLDDT and the resolved head are the only confidence terms
+                # computed per ATOM, so they are the only ones a parked slot
+                # reaches. PAE and PDE use token representatives and are
+                # left alone. `real` is None when the flag is off or the
+                # sample is not designing, which keeps both paths identical
+                # to the previous behaviour.
+                real = real_atom_mask(
+                    feat_dict,
+                    enabled=self.configs.loss.get("exclude_fake_atoms", False),
+                    reference=coord_mask.reshape(1, -1),
+                )
+                if real is not None:
+                    coord_mask = coord_mask & real.to(coord_mask.device)
                 per_atom_lddt, per_atom_weight = calculate_atom_bespoke_lddt(
                     pred_coordinate=pred_dict[confidence_coordinate][
                         ..., coord_mask, :
@@ -1876,6 +1907,14 @@ class MolLoss(nn.Module):
                     "resolved_loss": lambda: self.resolved_loss(
                         logits=pred_dict["resolved"],
                         coordinate_mask=label_dict["coordinate_mask"],
+                        # The head already takes "whether to consider the
+                        # atom in the loss"; the call site simply never
+                        # passed it. A parked slot's target is forced to
+                        # "observed" by the `coordinate_mask` it inherits.
+                        atom_mask=real.to(
+                            label_dict["coordinate_mask"].device
+                        ).expand_as(label_dict["coordinate_mask"]).float()
+                        if real is not None else None,
                     ),
                     "pae_loss": lambda: self.pae_loss(
                         logits=pred_dict["pae"],

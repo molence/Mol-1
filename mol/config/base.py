@@ -371,6 +371,9 @@ loss_configs = {
         "diffusion_chunk_size_outer": ValueMaybeNone(1),
         "diffusion_sparse_loss_enable": GlobalConfigValue("loss_metrics_sparse_enable"),
         "diffusion_lddt_loss_dense": True,  # only set true in initial training for training speed
+        # Keep the codebook's parked slots out of smooth-lDDT, pLDDT and
+        # the resolved head. Changes the signal -- see mol.design.fake_atoms.
+        "exclude_fake_atoms": False,
         "resolution": {"min": 0.1, "max": 4.0},
         "weight": {
             "alpha_confidence": 1e-4,

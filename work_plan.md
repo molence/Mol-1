@@ -2499,6 +2499,16 @@ Hold *everything* else fixed — xid 290/292 looked like a clean A/B and was not
 Found while diagnosing the flat `design/rmsd_designed`. None is blocking a
 run; all three are recorded so they are not rediscovered.
 
+**D1 — IMPLEMENTED 2026-12-12, behind `loss.exclude_fake_atoms` (default
+off). Scope was WIDER than first filed:** the entry below described pLDDT
+and the resolved head, both weighted 1e-4. The term that actually matters
+is `smooth_lddt_loss` at **weight 4.0** -- equal to the diffusion MSE --
+which grades atom PAIRS and admits every parked slot, because a slot
+inherits its host's `coordinate_mask`. Measured over 12 designing crops:
+**8.2% of lDDT pairs** involve a parked slot (19.1% worst case), with a
+median of **397 pairs at true distance zero**. With the flag on, that goes
+to **0 pairs**, removing 8.2% of the pairs. The original entry follows.
+
 **D1 — the confidence heads score the codebook's parked slots.** `pLDDT`
 and the experimentally-resolved head are computed PER ATOM
 (`loss.py:1849-1859`, `1876`), so they include the surplus slots: the model
