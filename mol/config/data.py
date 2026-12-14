@@ -77,6 +77,46 @@ default_weighted_pdb_configs = {
 }
 
 
+# MSAs and templates live under PROTENIX_DIR, not MOL_ROOT_DIR. The global
+# `data.msa` / `data.template` defaults point at $MOL_ROOT_DIR/mmcif_msa_template
+# and $MOL_ROOT_DIR/common/seq_to_pdb_index.json, NEITHER of which exists on this
+# box -- so an MSA-enabled run on a protenix set finds nothing and quietly trains
+# on single-sequence features with no templates. That is a silent downgrade of
+# the two inputs worth +0.38 lDDT between them (eval-only arms 477/478/480), and
+# until now the only fix was four `--set` flags per submit, which xids 477-480
+# each carried by hand.
+#
+# Protenix also ships its OWN sequence index (54 MB against the generic 2.2 MB),
+# so pointing only the raw paths here would still miss most lookups.
+#
+# Attached to every protenix dataset, so train and eval resolve the same way.
+PROTENIX_MSA_TEMPLATE = {
+    "msa": {
+        "prot_seq_or_filename_to_msadir_jsons": ListValue(
+            [os.path.join(PROTENIX_DIR, "common/seq_to_pdb_index.json")]
+        ),
+        "prot_msadir_raw_paths": ListValue(
+            [os.path.join(PROTENIX_DIR, "mmcif_msa_template")]
+        ),
+    },
+    "template": {
+        "prot_template_mmcif_dir": os.path.join(PROTENIX_DIR, "mmcif"),
+        "prot_template_raw_paths": ListValue(
+            [os.path.join(PROTENIX_DIR, "mmcif_msa_template")]
+        ),
+        "prot_seq_or_filename_to_templatedir_jsons": ListValue(
+            [os.path.join(PROTENIX_DIR, "common/seq_to_pdb_index.json")]
+        ),
+        "release_dates_path": os.path.join(
+            PROTENIX_DIR, "common/release_date_cache.json"
+        ),
+        "obsolete_pdbs_path": os.path.join(
+            PROTENIX_DIR, "common/obsolete_to_successor.json"
+        ),
+    },
+}
+
+
 data_configs = {
     "num_dl_workers": 16,
     "epoch_size": 10000,
@@ -107,9 +147,11 @@ data_configs = {
         # generate only. Chance a full_fold sample designs.
         "full_fold_design_rate": 0.8,
         "full_fold_span_min": 5,
-        "full_fold_span_max": 20,
+        "full_fold_span_max": 30,
         # generate only. Chance the span must touch another chain. 1.0 = PPI only.
         "interface_bias": 0.5,
+        # Blank the MSA where the sequence is blanked. See mol/design/msa_mask.py
+        "msa_mask": True,
         # Residue identity mechanism: "sequence" : "codebook"
         "identity": "codebook",
         "codebook_reference": "zero",
@@ -278,6 +320,7 @@ data_configs = {
                 "mol_2_type": ListValue(["ions"]),
             },
         },
+        **deepcopy(PROTENIX_MSA_TEMPLATE),
         **deepcopy(default_weighted_pdb_configs),
     },
     # Held-out folding eval: the prior-erosion alarm the design runs need.
@@ -299,6 +342,7 @@ data_configs = {
             "group_by_pdb_id": True,
             "find_eval_chain_interface": True,
         },
+        **deepcopy(PROTENIX_MSA_TEMPLATE),
         **deepcopy(default_test_configs),
     },
     "protenix_posebusters": {
@@ -315,6 +359,7 @@ data_configs = {
             "find_all_pockets": False,
             "max_n_token": GlobalConfigValue("test_max_n_token"),
         },
+        **deepcopy(PROTENIX_MSA_TEMPLATE),
         **deepcopy(default_test_configs),
     },
     "recentPDB_1536_sample384_0925": {
@@ -354,6 +399,12 @@ data_configs = {
         **deepcopy(default_test_configs),
     },
     "msa": {
+        # Share of extra MSA columns blanked per TRAIN sample. 0 disables.
+        "column_dropout": 0.0,
+        # Same, on TEST sets. Separate and 0 by default: a held-out set with
+        # a randomised input stops being the prior-erosion alarm. Raise it
+        # only to MEASURE what hiding columns costs.
+        "eval_column_dropout": 0.0,
         "enable_prot_msa": True,
         "prot_seq_or_filename_to_msadir_jsons": ListValue(
             [os.path.join(MOL_ROOT_DIR, "common/seq_to_pdb_index.json")]
@@ -418,3 +469,28 @@ data_configs = {
         MOL_ROOT_DIR, "common/clusters-by-entity-40.txt"
     ),
 }
+
+# The MSA-mask cost probe: the SAME held-out set at several dropout rates,
+# so ONE eval-only job measures the whole curve.
+#
+# Four separate jobs would each pay a node acquisition on preemptible
+# capacity -- measured at up to 22 minutes and a 900s worker-start timeout
+# -- plus a model load and a 1.4M-row index load, to learn one point of
+# it. The eval loop already iterates `data.test_sets` and namespaces its
+# metrics per set, so this needs no change in the runner at all.
+#
+# DERIVED from the base entry rather than written out, so a change to
+# `protenix_recentPDB` -- its pdb_list above all, which is what decides
+# how many structures each arm sees -- reaches every arm at once. Three
+# hand-copied blocks is how a comparison ends up with arms that differ by
+# more than the one variable.
+#
+# The rates bracket the real thing: a designed span was 2.7-17% of tokens
+# across the protenix samples measured, so 0.05 and 0.15 straddle it and
+# 0.30 is the stress point.
+for _tag, _rate in (("d05", 0.05), ("d15", 0.15), ("d30", 0.30)):
+    _probe = deepcopy(data_configs["protenix_recentPDB"])
+    _probe["msa"] = {**_probe.get("msa", {}), "eval_column_dropout": _rate}
+    data_configs[f"protenix_recentPDB_{_tag}"] = _probe
+del _tag, _rate, _probe
+

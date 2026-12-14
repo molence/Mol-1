@@ -118,6 +118,13 @@ class BaseSingleDataset(Dataset):
         # for a sample is derived from (seed, epoch, name, idx) so it is a
         # property of the SAMPLE, not of whichever worker drew it.
         self.design_configs = kwargs.get("design", None)
+        #: Share of MSA columns blanked at random, resolved by the CALLER.
+        #: A scalar and not the `data.msa` block, because exactly one key
+        #: is read and the one that applies differs by stage:
+        #: `column_dropout` on train, `eval_column_dropout` on test. A
+        #: dataset cannot tell which it is, so it is not asked to decide.
+        self._msa_column_dropout = float(kwargs.get("msa_column_dropout", 0.0)
+                                         or 0.0)
         self.seed = kwargs.get("seed", 42)
         self.epoch = 0
         self._design_schedule = None
@@ -465,6 +472,32 @@ class BaseSingleDataset(Dataset):
                         ignored)
             self._design_schedule = TaskSchedule(weights)
         return self._design_schedule
+
+    @property
+    def msa_mask_designed(self) -> bool:
+        """Should the MSA be blanked where the task blanks the sequence?
+
+        Defaults to ON whenever design is on. `msa[0]` and `profile` are
+        built from the native entity sequence (`msa_featurizer.py:490`),
+        which the blanker never touches -- so leaving this off hands the
+        model the answer it is being asked to invent. It is a flag only so
+        that the leak can be measured rather than argued about.
+        """
+        cfg = self.design_configs
+        if cfg is None or not cfg.get("enable", False):
+            return False
+        return bool(cfg.get("msa_mask", True))
+
+    @property
+    def msa_column_dropout(self) -> float:
+        """Share of extra MSA columns to blank, on EVERY sample.
+
+        Lives under `data.msa` and not under `data.design` on purpose: it
+        applies to folding samples too, and that is the whole point. See
+        `mol.design.msa_mask` for why masking without it trains the model
+        on a distribution it has never seen.
+        """
+        return self._msa_column_dropout
 
     @property
     def crop_spatial_only(self) -> bool:
@@ -1119,6 +1152,7 @@ class BaseSingleDataset(Dataset):
 
         # Make dummy features for not implemented features
         dummy_feats = []
+        has_msa = len(msa_features) > 0
         if len(msa_features) == 0:
             dummy_feats.append("msa")
         else:
@@ -1135,6 +1169,25 @@ class BaseSingleDataset(Dataset):
         )
         # Transform to right data type
         features_dict = data_type_transform(feat_or_label_dict=features_dict)
+
+        # Hide the answer from the MSA. AFTER the dtype transform so the
+        # masked values are written in the dtypes the model will read, and
+        # only when there is a real MSA -- `make_dummy_feature` fabricates
+        # the same keys for a sample that has none, and masking a
+        # fabricated column would log work that did not happen.
+        if has_msa and (self.msa_mask_designed or self.msa_column_dropout):
+            from mol.design import msa_mask
+
+            stats = msa_mask.apply(
+                features_dict,
+                mask_designed=self.msa_mask_designed,
+                dropout_rate=self.msa_column_dropout,
+                rng=np.random.default_rng(
+                    derive(self.seed, self.epoch, self.name, idx, "msa_mask")
+                ),
+            )
+            for key, value in stats.items():
+                features_dict[key] = torch.tensor([value])
         labels_dict = data_type_transform(feat_or_label_dict=labels_dict)
 
         # Is_distillation
@@ -1416,6 +1469,35 @@ def get_sample_weights(
         raise ValueError(f"Unknown sampler type: {sampler_type}")
 
 
+def _msa_dropout(data_config: Any, stage: str,
+                 dataset_name: str = "") -> float:
+    """The MSA column-dropout rate for `stage`, for one dataset.
+
+    Two keys and not one, because the right value differs in kind: on
+    train it is an augmentation that puts masked columns in-distribution,
+    and on test it is a deliberate probe. A single key would make every
+    training run quietly randomise its own held-out eval, which is the one
+    number a design run leans on to notice the prior eroding.
+
+    PER-DATASET OVERRIDE, falling back to the global `data.msa`. Same
+    precedence `get_msa_featurizer` already uses for the MSA paths, and it
+    is what lets one eval-only job carry several rates at once: declare
+    the same test set under several names, each with its own rate, and the
+    existing loop over `data.test_sets` measures the whole curve in a
+    single model load. Four separate jobs would pay four node
+    acquisitions on preemptible capacity to learn the same thing.
+    """
+    key = "column_dropout" if stage == "train" else "eval_column_dropout"
+    if dataset_name and dataset_name in data_config:
+        local = data_config[dataset_name]
+        if "msa" in local and key in local["msa"]:
+            return float(local["msa"][key] or 0.0)
+    msa = data_config.get("msa", None)
+    if msa is None:
+        return 0.0
+    return float(msa.get(key, 0.0) or 0.0)
+
+
 def _has_design_roles(indices_fpath: Union[str, Path]) -> bool:
     """Does this prepared index carry the `design_role` column?
 
@@ -1486,6 +1568,8 @@ def get_datasets(
         )
         dataset_param["limits"] = data_config.get("limits", -1)
         dataset_param["design"] = data_config.get("design", None)
+        dataset_param["msa_column_dropout"] = _msa_dropout(
+            data_config, "train", train_name)
         dataset_param["seed"] = configs.get("seed", 42)
         train_dataset = BaseSingleDataset(**dataset_param)
         train_datasets.append(train_dataset)
@@ -1536,6 +1620,10 @@ def get_datasets(
         # when the column is absent -- so a design run that leaves
         # `data.test_sets` at its stock value would die at dataset
         # construction rather than evaluate as before.
+        # Zero unless a run deliberately asks to measure what hiding MSA
+        # columns costs -- see `data.msa.eval_column_dropout`.
+        dataset_param["msa_column_dropout"] = _msa_dropout(
+            data_config, "test", test_name)
         if _has_design_roles(dataset_param["indices_fpath"]):
             dataset_param["design"] = data_config.get("design", None)
             dataset_param["seed"] = int(data_config.get("test_design_seed", 0))

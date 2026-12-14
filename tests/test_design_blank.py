@@ -103,6 +103,28 @@ def one_fab():
         [{"antibody": ["H"], "antigen": ["A"]}])
 
 
+def fab_with_framework(n=30):
+    """`one_fab` plus enough framework for a span to keep its context.
+
+    `one_fab` is six residues, which no longer designs anything: since
+    2026-12-12 `_design_span` refuses a chain that cannot spare
+    `MIN_OWN_CONTEXT` (20) residues beside the span, because a span that
+    eats its own chain arrives stranded and unplaceable. Real chains clear
+    that easily -- measured median own-chain context 145 over 692 protenix
+    samples -- so the fixture, not the rule, is what was unrealistic.
+    """
+    CDR = {26: ("TRP", 1), 27: ("GLY", 1), 28: ("TYR", 1),
+           50: ("SER", 2), 55: ("ALA", 3)}
+    # CONTIGUOUS. `one_fab` numbers its residues 26..28, 50, 99 -- Kabat
+    # style, with real gaps between them -- and the margin around a span on
+    # the 26..28 island holds four residues however long the chain is. A
+    # chain with numbering gaps is exactly what the guard is for, so the
+    # fixture has to be a chain the guard should pass.
+    rows = [("H", i, *CDR.get(i, ("SER", 0))) for i in range(20, 20 + n + 11)]
+    rows += [("A", 5, "SER", 0), ("A", 6, "ALA", 0)]
+    return make_system(rows, [{"antibody": ["H"], "antigen": ["A"]}])
+
+
 def rng(seed=0):
     return np.random.default_rng(seed)
 
@@ -826,7 +848,8 @@ class TestGenerateMode(unittest.TestCase):
     # --- what generate actually adds ----------------------------------------
 
     def test_generate_designs_a_full_fold_sample(self):
-        d = one_fab()
+        # `fab_with_framework`, not `one_fab`: see that helper.
+        d = fab_with_framework()
         r = blank_sample(d, rng(0), ONLY_FOLD, task_mode="generate",
                          full_fold_design_rate=1.0, full_fold_span_min=2,
                          full_fold_span_max=4, mask_full_prob=1.0)
@@ -899,7 +922,8 @@ class TestGenerateMode(unittest.TestCase):
         `TestFvCropMasks` above covers the antibody path itself, which this
         branch must leave reachable and unchanged under `abselector`.
         """
-        r = blank_sample(one_fab(), rng(0), ONLY_FOLD, task_mode="generate",
+        r = blank_sample(fab_with_framework(), rng(0), ONLY_FOLD,
+                         task_mode="generate",
                          full_fold_design_rate=1.0, full_fold_span_min=2,
                          full_fold_span_max=3, mask_full_prob=1.0)
         self.assertEqual(r.mode, "full_fold")
@@ -1008,7 +1032,9 @@ class TestGenerateMode(unittest.TestCase):
         produce the same 14-slot layout the CDR path does."""
         system = make_system(
             [("B", i, name, 0) for i, name in
-             enumerate(["TRP", "GLY", "TYR", "SER", "ALA"] * 4, start=1)],
+             # x6, not x4: 20 residues cannot spare `MIN_OWN_CONTEXT`
+             # beside a span, so the old fixture now designs nothing.
+             enumerate(["TRP", "GLY", "TYR", "SER", "ALA"] * 6, start=1)],
             [], side=CODEBOOK_SIDE)
         array = system["atom_array"]
         coord = np.asarray(array.coord).copy()

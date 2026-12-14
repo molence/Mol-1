@@ -1,6 +1,8 @@
 name: mol1-sft
 num_workers: 1          # 0 for Local GPU; N = N Ray Train workers
 gpus_per_worker: 1
+accelerator_type: A100-80G  # Ray chip name, e.g. A100-80G; null = any GPU node
+instance_type: null         # Anyscale node group, e.g. 1xa100-80gb-12cpu-170gb
 
 job:
   working_dir: .                      # uploaded to the cluster
@@ -23,9 +25,9 @@ env:
   ANYSCALE_SKIP_PYTHON_DEPENDENCY_TRACKING: "1"
 
 flags:
-  diffusion_batch_size: 16
-  model.N_cycle: 4
-  train_crop_size: 256
+  # diffusion_batch_size: 16
+  # model.N_cycle: 4
+  # train_crop_size: 256
 
   # -- identity and bookkeeping
   project: mol1-sft

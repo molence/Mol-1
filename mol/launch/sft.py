@@ -57,7 +57,27 @@ def train_fn(config: dict) -> None:
         os.environ.setdefault(str(key), str(value))
 
     argv = list(config["argv"])
-    resume = config.get("resume_from")
+    # Resolved HERE, in the worker, at the start of every attempt -- not
+    # once on the driver.
+    #
+    # `config` is built once at submit time and frozen into the Ray job.
+    # A worker that Ray restarts after a preemption replays that same
+    # dict, so a `resume_from` decided on the driver is the answer to
+    # "did this run have a checkpoint when it was SUBMITTED" -- which for
+    # a fresh run is always None. xid 469 was submitted at 16:39 with an
+    # empty checkpoint directory, trained to step ~190, wrote 99.pt and
+    # 199.pt, was preempted, and its retry replayed `resume_from: None`
+    # and started again from `mol-1-base.pt` at step 0. Its whole log
+    # contains one "Finish loading checkpoint, current step: 0" and the
+    # driver's one-time "has no checkpoint; starting from step 0". On a
+    # spot node preempted more often than `eval_interval`, such a run can
+    # never reach its first eval.
+    #
+    # The driver's answer is still used when the worker finds nothing, so
+    # an explicitly supplied `--load_checkpoint_path` and the
+    # resolve-at-submit path both behave as before on the first attempt.
+    resume = resolve_resume(config.get("flags") or {}) or config.get(
+        "resume_from")
     if resume:
         argv += ["--load_checkpoint_path", str(resume),
                  "--load_params_only", "false"]
@@ -219,14 +239,57 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
     # argmax is the residue the head is being asked to predict. The head
     # learns to copy it and sequence_loss collapses -- the curve looks
     # BETTER, which is why this is a hard error rather than a warning.
+    #
+    # `mol.design.msa_mask` closes it, so the refusal is now keyed on the
+    # MASK and not on the MSA: MSAs with design are the configuration this
+    # repo wants, and turning the mask off to get them back is the mistake
+    # worth refusing. The flag defaults True, so an unset key is safe.
     if on("data.design.enable") and on("data.msa.enable_prot_msa"):
-        raise LaunchConfigError(
-            "data.design.enable and data.msa.enable_prot_msa are both on. The "
-            "MSA profile carries the native residue at every blanked position, "
-            "so the sequence head can read the answer off it. Masking the MSA "
-            "at design positions is not implemented yet; set "
-            "data.msa.enable_prot_msa=false."
-        )
+        if str(flags.get("data.design.msa_mask", "true")
+               ).lower() in ("false", "0", "no"):
+            raise LaunchConfigError(
+                "data.design.enable and data.msa.enable_prot_msa are both on "
+                "with data.design.msa_mask=false. The MSA profile carries the "
+                "native residue at every blanked position, so the design head "
+                "can read the answer off it -- and `profile` reaches the "
+                "diffusion module too, baked into s_inputs. Leave "
+                "data.design.msa_mask on, or set "
+                "data.msa.enable_prot_msa=false."
+            )
+        # Masking alone is a distribution the pretrained trunk has never
+        # seen. Warned, not refused: it is a quality knob, and 0.0 is a
+        # legitimate choice for an experiment that wants the mask isolated.
+        if not float(flags.get("data.msa.column_dropout", 0.0) or 0.0):
+            logger.warning(
+                "data.design.msa_mask is on with data.msa.column_dropout=0. "
+                "`mol-1-base` was pretrained with MSAs and has never seen a "
+                "masked column, so every masked column is off-distribution "
+                "exactly where the task is hardest. Consider "
+                "data.msa.column_dropout=0.05 so folding samples carry "
+                "masked columns too.")
+
+    # Templates leak the other half of the answer, and nothing masks them.
+    #
+    # `mol.design.msa_mask` closes the SEQUENCE leak. A template closes
+    # nothing: it hands the model a homolog's BACKBONE over the designed
+    # span, which is exactly what `design_rmsd` asks it to invent. The
+    # four-arm eval put templates at +0.263 lDDT on plain folding (477 vs
+    # 478), so they are worth having -- on the folding share.
+    #
+    # A warning and not a refusal, because the right answer depends on what
+    # the run is for and there is no flag yet that says "templates on
+    # folding samples only". `data.template.template_dropout_rate` is the
+    # blunt instrument available today.
+    if on("data.design.enable") and on("data.template.enable_prot_template"):
+        logger.warning(
+            "data.design.enable and data.template.enable_prot_template are "
+            "both on. Nothing masks a template at designed positions, so the "
+            "model is shown a homolog's backbone over the span it is being "
+            "asked to design -- the structural twin of the MSA profile leak, "
+            "and design_rmsd will look better than the model is. Raise "
+            "data.template.template_dropout_rate, or set "
+            "data.template.enable_prot_template=false, until template "
+            "masking exists.")
 
     keywords = flags.get("ema_mutable_param_keywords") or []
     decay = float(flags.get("ema_decay", -1.0))
@@ -412,6 +475,40 @@ def check_biotite_pin(flags: dict[str, Any], job: dict[str, Any]) -> None:
         f"UnboundLocalError after ten retries. Pass {fix}.")
 
 
+#: The Ray resource an Anyscale node group advertises. Printed by
+#: `ray status` as `anyscale/node-group:1xa100-40gb-12cpu-85gb`, so the
+#: value a user passes to `--instance-type` is the part after the colon.
+NODE_GROUP_RESOURCE: str = "anyscale/node-group:{}"
+
+#: How much of that resource a worker asks for. A node group advertises one
+#: unit per NODE, so asking for a whole unit would let only one worker onto
+#: a node that has several GPUs. A sliver expresses "must be this kind of
+#: node" without expressing "must be alone on it", which is the whole
+#: intent -- the GPU count is what actually rations placement.
+NODE_GROUP_SHARE: float = 0.001
+
+
+def worker_resources(spec: Any) -> Optional[dict[str, float]]:
+    """``resources_per_worker`` for this spec's placement constraints.
+
+    GPUs ration placement; `instance_type` narrows WHICH nodes qualify.
+    They are separate keys in one dict because Ray treats every entry as a
+    conjunction -- a worker needs all of them -- which is exactly the
+    meaning wanted: this many GPUs, on that node group.
+
+    Returns None when nothing is constrained, because `ScalingConfig`
+    distinguishes an empty dict from absent and a CPU smoke test must keep
+    asking for nothing.
+    """
+    resources: dict[str, float] = {}
+    if spec.gpus_per_worker:
+        resources["GPU"] = float(spec.gpus_per_worker)
+    instance_type = getattr(spec, "instance_type", None)
+    if instance_type:
+        resources[NODE_GROUP_RESOURCE.format(instance_type)] = NODE_GROUP_SHARE
+    return resources or None
+
+
 def resolve_resume(flags: dict[str, Any]) -> Optional[Path]:
     """
     The latest checkpoint of this run, if it has one.
@@ -441,6 +538,11 @@ def build_config(spec: RunSpec, argv: list[str]) -> dict[str, Any]:
         "argv": argv,
         "env": dict(spec.env),
         "resume_from": str(resume) if resume else None,
+        # Carried so the WORKER can re-resolve on every attempt; see
+        # `train_fn`. Only `base_dir` and `run_name` are read, but the
+        # whole flag dict goes rather than two strings, so a later change
+        # to `resolve_resume` does not need the payload widened to match.
+        "flags": dict(spec.flags),
     }
 
 
@@ -479,8 +581,8 @@ def run(spec: RunSpec, argv: list[str], storage_path: Optional[str] = None,
     scaling = ScalingConfig(
         num_workers=spec.num_workers,
         use_gpu=bool(spec.gpus_per_worker),
-        resources_per_worker=({"GPU": spec.gpus_per_worker}
-                              if spec.gpus_per_worker else None),
+        resources_per_worker=worker_resources(spec),
+        accelerator_type=spec.accelerator_type,
     )
     # `RunConfig.name` is what the Anyscale and Ray dashboards label the run
     # with, and what names Ray Train's artifacts directory. It must be the
@@ -511,6 +613,19 @@ def build_spec(args: argparse.Namespace) -> tuple[RunSpec, list[str]]:
         overrides.append({"num_workers": args.num_workers})
     if args.gpus_per_worker is not None:
         overrides.append({"gpus_per_worker": args.gpus_per_worker})
+    # `getattr`, for the same reason as `--pip` below: `build_spec` is
+    # called with hand-built namespaces too, and a flag added later must
+    # not break a caller that predates it.
+    #
+    # `is not None`, not truthiness: an empty string is how a caller CLEARS
+    # a constraint the spec set, and `RunSpec.override` normalises it back
+    # to None. Truthiness would silently ignore that.
+    instance_type = getattr(args, "instance_type", None)
+    if instance_type is not None:
+        overrides.append({"instance_type": instance_type})
+    accelerator_type = getattr(args, "accelerator_type", None)
+    if accelerator_type is not None:
+        overrides.append({"accelerator_type": accelerator_type})
     if args.run_name:
         overrides.append({"flags": {"run_name": args.run_name}})
     # `getattr`, because `--pip` lives on submit_sft.py's parser and not in
@@ -547,6 +662,13 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
                         help="0 = in-process, no Ray; N = N Ray Train workers")
     parser.add_argument("--gpus-per-worker", type=int, default=None,
                         help="0 runs on CPU -- for smoke tests, not training")
+    parser.add_argument("--instance-type", default=None, metavar="NODE_GROUP",
+                        help="pin workers to an Anyscale node group, as named "
+                             "by `ray status` (anyscale/node-group:NAME). "
+                             "Pass '' to clear one the spec set")
+    parser.add_argument("--accelerator-type", default=None, metavar="CHIP",
+                        help="pin workers to a Ray accelerator type, e.g. "
+                             "A100-80G, A100-40G, H100")
     parser.add_argument("--run-name", default=None, help="override run_name")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the resolved spec and argv, submit nothing")

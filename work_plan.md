@@ -2537,11 +2537,133 @@ killed 462 on 2026-12-12 (`OSError: [Errno 28]` from the permutation error
 dump, the first write to fail). Either keep the last N checkpoints, or
 raise the interval and accept a longer replay after a preemption.
 
+**D4 — templates leak the designed backbone, and nothing masks them.**
+Filed 2026-12-13, when MSAs were turned on. `mol/design/msa_mask.py` closes
+the SEQUENCE leak; a template closes nothing. It hands the model a
+homolog's *backbone* over the designed span, which is precisely what
+`rmsd_designed` asks it to invent — the structural twin of the profile
+leak, and it will make the geometry numbers look better than the model is.
+`check_design_consistency` warns rather than refuses, because the right
+answer is "templates on the folding share, off on designing samples" and
+there is no flag for that yet; `data.template.template_dropout_rate` is the
+blunt instrument available today. Deferred, not forgotten: the MSA half was
+the one blocking a run.
+
 **Task 13 — Measure it with the Stage 0 harness.** Generate designs with the
 tuned model, label them with `epitope_agreement`, and re-run
 `nbs/verifier_audit.ipynb` with two cells repointed. This answers both open
 questions in one run: did SFT raise the epitope hit rate, and does any
 verifier discriminate on *Mol-1's* designs rather than BoltzGen's.
+
+### MSAs and templates, turned ON (2026-12-13)
+
+Every design run to date ran `enable_prot_msa false` and
+`enable_prot_template false`. There was one reason: `msa[0]` and `profile`
+are built from the native entity sequence (`mol/data/msa/msa_featurizer.py:490`),
+which the runtime blanker never touches, so at a blanked position the MSA
+carried the answer. `mol/launch/sft.py` refused the combination outright.
+
+**What that cost, measured.** Four eval-only arms on `protenix_recentPDB`,
+design disabled, from `mol-1-base.pt`, N_sample=5 / N_cycle=20:
+
+| xid | MSA | template | lDDT | MSE loss | total loss |
+|---|---|---|---|---|---|
+| 477 | ✗ | ✗ | **0.4643** | 175.7 | 705.2 |
+| 478 | ✗ | ✓ | **0.7272** | 99.5 | 399.6 |
+| 480 | ✓ | ✓ | **0.8426** | 59.6 | 239.7 |
+
+Templates alone are worth **+0.263 lDDT (+57%)**; both together **+0.378
+(+81%)**. The 0.4643 baseline validates against xid 469's independent
+step-0 eval (0.44). `mol-1-base.pt` carries **229 MSA-module and 89
+template keys** — it was pretrained with both.
+
+So criticism 4 under *Being critical of the dataset* — *"if MSA-free,
+confirm the trunk degrades gracefully rather than assuming it"* — is
+answered, and the answer is **it does not**. Running MSA-free threw away
+45% of the model's folding accuracy. Every design number measured before
+2026-12-13 was measured on a model running at roughly half strength.
+
+**Why `profile` is the part that matters.** It is not part of the MSA
+module. `InputFeatureEmbedder` folds it into `s_inputs` beside `restype`,
+and `mol/model/mol.py:725` deletes the `msa` keys only *after* `s_inputs`
+exists — so the profile reaches the **diffusion** module even though the
+MSA itself does not. Masking only `msa` would have left the leak wide open
+on the path that actually places atoms.
+
+**The fix — `mol/design/msa_mask.py`.** A masked column becomes `X` (id 20)
+in *every* row, not just the query: masking the query alone leaves the
+profile reconstructible from the homologs. `profile` becomes a one-hot at
+the same index, which is exactly the profile an all-`X` column would
+*produce* (`profile[i]` counts `msa == i`). Zeroing it instead would have
+been easier and wrong — a zero vector is not a distribution and no real
+column makes one. Deletion features go to zero.
+
+Verified on real protenix samples: **0** designed columns whose profile
+still argmaxes to a real residue, `msa` all-`X` across every row, with
+unmasked columns still carrying 22 distinct residues.
+
+**Column dropout, and why it is not optional.** `mol-1-base` has never seen
+a masked column, so masking only the designed ones introduces a
+distribution shift exactly where the task is hardest — a design run would
+then be testing two new things at once. `data.msa.column_dropout` masks
+random extra columns on *every* train sample, including folding ones, to
+put masked columns in-distribution. `data.msa.eval_column_dropout` is a
+deliberately separate key: one key would make every training run quietly
+randomise its own prior-erosion alarm.
+
+**A data-path bug found on the way.** `data.msa` and `data.template`
+default to `$MOL_ROOT_DIR/mmcif_msa_template` and
+`$MOL_ROOT_DIR/common/seq_to_pdb_index.json`, **neither of which exists on
+this box** — the real files are under `PROTENIX_DIR`, and protenix ships
+its own 54 MB sequence index against the generic 2.2 MB one. An
+MSA-enabled run on a protenix set would have found nothing and quietly
+trained single-sequence. xids 477–480 each carried **seven** `--set` path
+flags by hand to work around it (two MSA, five template); `PROTENIX_MSA_TEMPLATE` in `mol/config/data.py` now
+attaches the right paths to all three protenix datasets.
+
+**What the mask costs — ANSWERED 2026-12-13.** xids 492/493/494
+(`maskarm-d05/d15/d30`) against the already-measured control, the same 96
+structures (`sample96_seed42`) at `eval_column_dropout` ∈ {0, 0.05, 0.15,
+0.30}, `N_sample=1` / `N_cycle=4`. Rates bracket the real thing: a designed
+span was 2.7–17% of tokens across the samples measured. All four arms ran
+96/96 with no preemption.
+
+| dropout | hidden cols/sample | % of tokens | lDDT | vs control |
+|---|---|---|---|---|
+| 0.00 | 0 | 0% | **0.8400** (and 0.8401) | — |
+| 0.05 | 22.97 | 5.0% | **0.8422** | +0.0022 |
+| 0.15 | 69.77 | 15.2% | **0.8341** | −0.0059 |
+| 0.30 | 139.50 | 30.3% | **0.8225** | −0.0175 |
+
+**There is no cliff.** Past 5% the decline is linear to within the
+measurement: −0.00081 lDDT per point of masking from 5→15, −0.00077 from
+15→30. The model gives up its notes gracefully rather than collapsing once
+some threshold of context is gone. The hidden-column counts land on the
+requested rates, which is the `msa_masked_random` eval counter doing its
+job — a flat lDDT with a zero counter would have meant the knob never
+reached the dataset.
+
+**So masking is cheap where it matters.** At a realistic designed span the
+cost is **0.002–0.014 lDDT**, against the **+0.378** that MSAs and
+templates are worth. Even the 30% stress arm — about double any real span
+— sits at 0.8225, still **0.095 above template-only (0.7272)** and 0.358
+above neither. Closing the leak costs roughly 1–4% of what the leak was
+paying for. **MSAs stay on.**
+
+A caveat on the noise floor, because the first version of this entry got it
+wrong. Two runs of the IDENTICAL control differ by 0.00012, but that
+measures only nondeterminism on identical inputs. The 0.05 arm landing
+*above* control shows the sample-level spread with genuinely different
+inputs is nearer ±0.002, so read 0.05 as "indistinguishable from control",
+not as an improvement. The 0.15 and 0.30 points are several times that
+spread and are real.
+
+**A free finding about eval cost.** This control, at `N_sample=1` /
+`N_cycle=4` on 96 structures, scored 0.8400 against xid 480's **0.8426**
+at `N_sample=5` / `N_cycle=20` on 384. The expensive settings bought
+**0.0026** — essentially nothing on median lDDT — for ~4x the runtime.
+Budget eval at the cheap settings unless the metric being read actually
+needs the best-of-N ranking.
 
 ### Success criteria
 
@@ -3015,12 +3137,16 @@ order of how much damage they do:
    times, often with the same CDR-H3. Deduplicate and split on **CDR-H3
    sequence identity**, not entity-40 and certainly not randomly. A random
    split here leaks the test set into training almost by construction.
-4. **No MSAs.** The `mol1_gen` recipe ran `enable_prot_msa false`, but Mol-1's
-   trunk has a 4-block MSA module it expects to be fed; training without MSAs
-   and evaluating with them (or vice versa) is a distribution shift that will
-   be read as a design failure. Your own `df-boltzgen:TODO` opens with *"Mol1 -
-   With MSA + TMPT"*. Decide one regime and hold it; if MSA-free, confirm the
-   trunk degrades gracefully rather than assuming it.
+4. **No MSAs — ANSWERED 2026-12-13, and the answer is bad.** The `mol1_gen`
+   recipe ran `enable_prot_msa false`, but Mol-1's trunk has a 4-block MSA
+   module it expects to be fed. The instruction here was *"if MSA-free,
+   confirm the trunk degrades gracefully rather than assuming it"*. It was
+   measured instead of assumed: MSA-free folding lDDT is **0.4643** against
+   **0.8426** with MSA + templates — a 45% loss, not graceful degradation.
+   Every design number taken before that date came off a half-strength
+   model. The regime is now decided and held: **MSA + templates ON**, with
+   `mol/design/msa_mask.py` closing the answer-key leak that was the reason
+   for turning them off. See *MSAs and templates, turned ON* under Stage 1c.
    Compounding this: antibody MSAs are near-useless anyway — a ColabFold search
    on a VH returns mostly other antibodies — which is part of why AF3-lineage
    models underperform on Ab–Ag in the first place.
@@ -3054,6 +3180,57 @@ Stages 0–3 together land near **1,100 GPU-h**, most of it on spot. Adding
 Stage 4a keeps the whole programme under **~1,250 GPU-h** — still a third of a
 *single* GRPO campaign run on on-demand hardware against an unvalidated
 reward.
+
+### What the cluster actually does (measured 2026-12-13)
+
+The table above budgets GPU-hours. It does not budget for the fact that the
+hours are not reliably purchasable, which is a separate failure mode and the
+one that has actually cost time.
+
+**Eval is expensive, and the cost is in the config, not the model.** A
+`protenix_recentPDB` eval runs **~90 s per structure** at the spec's stock
+inference settings — `model.N_cycle: 20`, `sample_diffusion.N_sample: 5`,
+`N_step: 200`. The full 384-structure set is therefore **~9.6 h per arm**.
+Dropping to `N_sample=1` / `N_cycle=4` (the `docs/finetune.md` value) takes
+it to **~21 s**, a 4× saving that costs only the best-of-5 ranking
+selection. The first structure always takes ~5 min (warmup), so a tqdm ETA
+read off one sample overestimates by ~3×.
+
+**Capacity is preemptible and scarce.** The only GPU node group is
+`1xa100-80gb-12cpu-170gb` (`a2-ultragpu-1g`), **spot**, in
+us-central1-a/c. Launches fail routinely — `a2-ultragpu-1g … currently
+unavailable in the us-central1-c zone` — and a *running* node was preempted
+(`received SIGTERM`) after ~30 minutes. There is no CPU worker group: the
+head is the only node tagged `anyscale/cpu_only:true` and it advertises
+**CPU = 0**, so nothing schedules there.
+
+**The consequence, which is not obvious.** Eval has **no checkpoint or
+resume** — a preemption restarts it from structure 0. Any eval whose
+runtime exceeds the node lifetime will *never* finish, no matter how many
+retries Ray spends. This is what killed xid 490. Budget eval work to fit
+inside ~30 minutes, or move to on-demand.
+
+Three practical consequences for how runs are submitted:
+
+1. **One job per arm when the sweep is long; one job for many
+   `data.test_sets` only when it is short.** The eval loop namespaces per
+   set (`eval_namespace`), so one job CAN cover a whole sweep on one model
+   load — and xid 491 did exactly that and never finished. With no eval
+   resume, arm *k* of a combined job needs *k* x 35 min of uninterrupted
+   node, so arm 4 needed ~2.3 h; the node died at ~35 min, twice, and each
+   death restarted the sweep at arm 1. It spent its whole life re-measuring
+   the control. Split into one job per arm (xids 492/493/494) the same
+   work finished 3/3 with no preemption at all, because a death then costs
+   one arm rather than everything completed so far. Consolidate against
+   node ACQUISITION risk; split against node LIFETIME risk, and on this
+   cluster lifetime is the binding one.
+2. **`RAY_TRAIN_WORKER_GROUP_START_TIMEOUT_S` is 900 and is NOT reachable
+   from `--set`** — that writes `flags`, not the `job:` block in
+   `config/train/generator.yaml`. A job that waits longer than 15 minutes
+   for a node fails and reschedules.
+3. **Check the eval ETA before walking away.** Two samples of the progress
+   bar, several minutes apart, is enough to tell a 30-minute run from a
+   10-hour one.
 
 ---
 

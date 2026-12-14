@@ -35,6 +35,7 @@ basic_configs = {
     "log_interval": RequiredValue(int),
     "checkpoint_interval": -1,
     "keep_last_checkpoints": 5,  # per series; 0 keeps every one
+    "design_dump_interval": 0,  # steps between design CIF dumps; 0 disables
     # Steps at which to evaluate, on top of `eval_interval`. "At step k"
     # means the model that has taken k steps, so [0] evaluates the
     # untrained starting point -- the baseline every later eval number is

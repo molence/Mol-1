@@ -34,7 +34,8 @@ from mol.data.constants import STD_RESIDUES
 from mol.design.cdr import as_int
 
 __all__ = ["DesignTask", "AbselectorTask", "GenerateTask", "task_for",
-           "TASK_MODES", "INTERFACE_CUTOFF", "SPAN_CONTEXT_MARGIN"]
+           "TASK_MODES", "INTERFACE_CUTOFF", "SPAN_CONTEXT_MARGIN",
+           "MIN_OWN_CONTEXT"]
 
 #: The modes `data.design.task_mode` accepts.
 TASK_MODES: tuple[str, ...] = ("abselector", "generate")
@@ -58,6 +59,22 @@ TASK_MODES: tuple[str, ...] = ("abselector", "generate")
 #: 186 own-chain context tokens, and a 30-residue span plus 64 of margin is
 #: the same order without crowding out the rest of a 256-token crop.
 SPAN_CONTEXT_MARGIN: int = 32
+
+#: The own-chain context a designed span must arrive with, in residues.
+#:
+#: `SPAN_CONTEXT_MARGIN` banks this context and the cropper is forbidden to
+#: evict a banked token, so a span that lands short of it was NEVER given
+#: the context -- it did not lose it. That happens when the span eats its
+#: own chain: a segment qualifies on `span_min` (5) alone, and the length
+#: draw was capped only by `min(span_max, len(residues))`, so a 29-residue
+#: chain could give 18 residues to the span and keep 11. xid 467 logged
+#: exactly that, 3 times in 600 samples.
+#:
+#: 20 for the same reason `audit.STRANDED_CONTEXT` is 20 -- roughly two
+#: turns of helix either side, below which there is not enough local
+#: structure to place the span at all. The audit imports this one, so the
+#: alarm and the guarantee cannot drift apart.
+MIN_OWN_CONTEXT: int = 20
 
 
 #: How close two chains must come for the residue to count as "at an
@@ -242,6 +259,15 @@ def _design_span(
 
     # Ordered unique residues per chain, carrying their seq_id so the runs
     # below can be cut on a real numbering gap.
+    # One row per RESIDUE of the whole structure, not just the designable
+    # ones: the context a span will be banked with is every token of its
+    # chain inside the margin, designable or not.
+    _, _first = np.unique(keys, return_index=True)
+    res_chain = chains[_first]
+    res_seq = seq_ids[_first]
+    _names, _counts = np.unique(res_chain, return_counts=True)
+    chain_total = dict(zip(_names.tolist(), _counts.tolist()))
+
     by_chain: dict[str, list[tuple[str, int]]] = {}
     seen: set[str] = set()
     for chain, key, seq_id in zip(chains[pool], keys[pool], seq_ids[pool]):
@@ -269,9 +295,18 @@ def _design_span(
         if len(run) >= span_min:
             segments.append((chain, run))
 
+    # A chain with fewer than `span_min + MIN_OWN_CONTEXT` residues cannot
+    # hold a span AND the context that makes it placeable, whatever the
+    # length draw does. Dropped here rather than after the draw, so the
+    # weighted pick never spends its probability on a chain that would only
+    # be refused below.
+    segments = [(c, r) for c, r in segments
+                if chain_total.get(c, 0) - MIN_OWN_CONTEXT >= span_min]
+
     if not segments:
         return (np.zeros(len(pool), dtype=bool),
-                f"no chain has {span_min} consecutive designable residues")
+                f"no chain has {span_min} consecutive designable residues "
+                f"and {MIN_OWN_CONTEXT} more for context")
 
     # See THE RNG CONTRACT above: the coin is tossed before the structure is
     # consulted, so a monomer consumes the same draws as a complex.
@@ -310,7 +345,12 @@ def _design_span(
     # `.random()` and not `.integers()`: the schedule's RNG is duck-typed on
     # the three methods `dfutils.sampling` already uses, and `_design_span`
     # must not be the one that widens that contract.
-    high = min(int(span_max), len(residues))
+    # Capped so the chain keeps `MIN_OWN_CONTEXT` residues whatever is
+    # drawn. The draw itself is untouched -- still exactly one `.random()`,
+    # so the RNG stream is identical to before for every sample whose cap
+    # does not bite.
+    high = min(int(span_max), len(residues),
+               int(chain_total.get(chain, 0)) - MIN_OWN_CONTEXT)
     length = span_min + int(rng.random() * (high - span_min + 1))
     length = max(span_min, min(length, high))
     # Choosing the segment is not enough -- a 200-residue segment can touch
@@ -329,6 +369,24 @@ def _design_span(
     chosen = set(residues[start:start + length])
 
     mask = pool & np.isin(keys, list(chosen))
+
+    # The cap above uses the chain's TOTAL residue count, which a chain with
+    # numbering gaps can satisfy while the margin around this particular
+    # span still comes up short. Counted here on the span that was actually
+    # drawn, so the guarantee holds for every cause rather than only for
+    # short chains. No RNG is consulted, so refusing costs no draw and the
+    # stream stays aligned with a run that did not refuse.
+    span_seq = seq_ids[mask]
+    if len(span_seq):
+        in_margin = ((res_chain == chain)
+                     & (res_seq >= int(span_seq.min()) - SPAN_CONTEXT_MARGIN)
+                     & (res_seq <= int(span_seq.max()) + SPAN_CONTEXT_MARGIN))
+        context = int(in_margin.sum()) - length
+        if context < MIN_OWN_CONTEXT:
+            return (np.zeros(len(pool), dtype=bool),
+                    f"span on chain {chain} would arrive with {context} "
+                    f"own-chain context residues, under {MIN_OWN_CONTEXT}")
+
     where = " at an interface" if biased else ""
     return mask, f"designing {length} residues of chain {chain}{where}"
 

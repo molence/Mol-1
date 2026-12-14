@@ -184,6 +184,14 @@ class MolTrainer(object):
         # Global_step equals to self.step * self.iters_to_accumulate
         self.global_step = 0
         self.start_step = 0
+        # The step a design dump is next DUE. Not a modulo test: a dump is
+        # only useful on a sample that designs, and at a design rate of 0.3
+        # two due steps in three hold a folding sample. Due-then-wait dumps
+        # the first designing sample at or after the due step, so the
+        # interval is a floor on the gap rather than a lottery.
+        self.design_dump_interval = int(
+            self.configs.get("design_dump_interval", 0) or 0)
+        self._design_dump_due = 0
         # Add for grad accumulation, it can increase real batch size
         self.iters_to_accumulate = self.configs.iters_to_accumulate
 
@@ -457,6 +465,82 @@ class MolTrainer(object):
             torch.save(checkpoint, path)
             self.print(f"Saved checkpoint to {path}")
             self.prune_checkpoints()
+
+    def shutdown(self) -> None:
+        """Flush and release what the process must not exit holding.
+
+        Called on EVERY exit path out of `run()`, which is the whole point:
+        the two steps below are not cleanup niceties, they are the only
+        reason a run's last data reaches anyone.
+
+        `wandb.finish()` is the flush. wandb buffers and syncs in a side
+        process, and holds the current step's row open until a log at a
+        higher step closes it. Under a launcher that tears the worker down
+        the moment training returns -- Ray Train does -- an unfinished run
+        loses its last points and stays "running" in the UI for ever.
+
+        Idempotent, so a caller that is not sure whether teardown already
+        happened can simply call it: `wandb.finish()` on a finished run is
+        a no-op, and the process group is only destroyed if initialised.
+        """
+        if self.configs.use_wandb and DIST_WRAPPER.rank == 0:
+            self.wandb.finish()
+
+        if DIST_WRAPPER.world_size > 1 and dist.is_initialized():
+            dist.destroy_process_group()
+
+    def log_msa_mask_stats(self, batch: dict) -> None:
+        """How many MSA columns the mask actually hid, per sample.
+
+        Read off the BATCH and not off the config. `mol.design.msa_mask`
+        can end up doing nothing for several reasons that look identical
+        from outside -- the flag not reaching the dataset, a sample with no
+        MSA, a crop that took the designed span away -- and the leak it
+        closes is the kind that makes the loss curve look BETTER. A counter
+        sitting at zero is the only cheap way to notice.
+
+        Absent keys log nothing rather than zero: a run with MSAs off has
+        no columns to mask, and a flat zero there would read as a mask that
+        is failing instead of one that was never asked for.
+        """
+        feats = batch.get("input_feature_dict") or {}
+        for key in ("msa_masked_designed", "msa_masked_random"):
+            value = feats.get(key)
+            if value is not None:
+                self.train_metric_wrapper.add(
+                    key, float(value.reshape(-1)[0]), namespace="design")
+
+    def maybe_dump_design(self, batch: Dict[str, Any]) -> None:
+        """Write this sample's task and rollout to disk, if one is due.
+
+        Called from `train_step` while `pred_dict` is still on the batch --
+        `coordinate_mini` exists only between the forward and the next
+        iteration, so a dump from the run loop would have to re-run the
+        rollout to see anything.
+
+        Rank 0 only, because N ranks would write N different samples under
+        one step directory and the files would not be comparable. Off by
+        default: `design_dump_interval` of 0 writes nothing, and xid 462's
+        `ENOSPC` is the reason anything that writes per-step is opt-in.
+        """
+        if not self.design_dump_interval or DIST_WRAPPER.rank != 0:
+            return
+        if self.step < self._design_dump_due:
+            return
+        from mol.design.dump import dump_batch
+
+        written = dump_batch(
+            batch, step=self.step,
+            structure_dir=self.structure_dir,
+            prediction_dir=self.prediction_dir)
+        if not written:
+            # A folding sample, or a dump that failed and logged itself.
+            # Either way the due step stands, so the next designing sample
+            # is taken instead of waiting a whole interval for another.
+            return
+        self._design_dump_due = self.step + self.design_dump_interval
+        self.print(f"Dumped design sample at step {self.step}: "
+                   f"{', '.join(str(p) for p in written)}")
 
     def prune_checkpoints(self) -> None:
         """Keep only the newest `keep_last_checkpoints` of each series.
@@ -784,6 +868,21 @@ class MolTrainer(object):
                     )
                     simple_metrics.update(loss_dict)
 
+                # How many MSA columns were hidden from THIS eval sample.
+                #
+                # On the eval path the rate is `data.msa.eval_column_dropout`,
+                # which is 0 unless a run deliberately set it to measure what
+                # hiding columns costs. Without this the arms of such a
+                # comparison are indistinguishable from a run where the knob
+                # never reached the dataset: both show an unchanged lDDT.
+                #
+                # `mol.py` strips the msa features during forward but not
+                # these counters -- they are not in its delete list.
+                for stat in ("msa_masked_designed", "msa_masked_random"):
+                    hidden = batch.get("input_feature_dict", {}).get(stat)
+                    if hidden is not None:
+                        simple_metrics[stat] = float(hidden.reshape(-1)[0])
+
                 # Update metric aggregator
                 for key, value in simple_metrics.items():
                     # Same shortening on the eval side, so a reader can put
@@ -874,6 +973,10 @@ class MolTrainer(object):
             self.optimizer.zero_grad(set_to_none=True)
             self.lr_scheduler.step()
 
+        self.maybe_dump_design(batch)
+
+        self.log_msa_mask_stats(batch)
+
         for key, value in loss_dict.items():
             # The filter runs on the ORIGINAL key: every design sub-metric
             # happens to contain "loss" via its prefix, and renaming first
@@ -898,6 +1001,20 @@ class MolTrainer(object):
         """
         if self.configs.eval_only:
             self.evaluate()
+            # The SAME teardown the training path gets. Without it an
+            # eval-only run returned straight out of `run()` and never
+            # flushed: wandb holds the newest row open until a log at a
+            # higher step closes it, and an eval-only run logs exactly one
+            # row, at step 0, with no later step to ever close it. xids
+            # 477/478/480 therefore each produced a full eval and left
+            # wandb with zero rows and a `crashed` state -- the numbers
+            # survived only in the job logs.
+            #
+            # `assert_replicas_agree` is deliberately NOT here: it asks
+            # whether GRADIENTS stayed in sync, and an eval-only run takes
+            # no optimiser step, so the question is vacuous. Running it
+            # anyway could only ever turn a good eval into a failure.
+            self.shutdown()
             return
         # `eval_at` is honoured inside the loop, so step 0 is evaluated there
         # rather than here. One call site means one answer to "which model
@@ -1009,15 +1126,7 @@ class MolTrainer(object):
         if self.use_ddp:
             assert_replicas_agree(self.model)
 
-        # wandb buffers and syncs in a side process. Under a launcher that
-        # tears the worker down the moment training returns -- Ray Train does
-        # -- an unfinished run loses its last points and stays "running" in
-        # the UI for ever. finish() is the flush.
-        if self.configs.use_wandb and DIST_WRAPPER.rank == 0:
-            self.wandb.finish()
-
-        if DIST_WRAPPER.world_size > 1 and dist.is_initialized():
-            dist.destroy_process_group()
+        self.shutdown()
 
 
 def main() -> None:

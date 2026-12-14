@@ -107,7 +107,11 @@ GUARANTEEING_CROP_MODES = ("paratope", "paratope+epitope", "loops")
 #: blanker now banks `blank.SPAN_CONTEXT_MARGIN` (32) residues either
 #: side, so a conforming generate run clears this by a wide margin and
 #: the check is a regression alarm rather than a tuning knob.
-STRANDED_CONTEXT = 20
+#: Imported, not repeated: `_design_span` now REFUSES a span that cannot
+#: arrive with this much own-chain context, so the alarm and the guarantee
+#: are the same number by construction. A violation after 2026-12-12 means
+#: the producer's guard was bypassed, which is what an alarm should mean.
+from mol.design.task import MIN_OWN_CONTEXT as STRANDED_CONTEXT  # noqa: E402
 
 
 def observe_sample(blanked: Any, feats: Mapping[str, Any]) -> dict[str, Any]:
@@ -810,6 +814,31 @@ def dataset_params(configs: Any, dataset_name: str, dataset_dir: str = "",
         design=design,
         seed=seed,
     )
+
+    # The MSA, and the knobs `mol.design.msa_mask` reads off it.
+    #
+    # Built from the SAME `get_msa_featurizer` the trainer calls, and only
+    # when the config asks for it -- `enable_prot_msa` false leaves the
+    # featurizer None and the sample carries dummy MSA features, exactly as
+    # in a run. Without this an audit cannot see the MSA at all, which is
+    # how the profile leak survived as long as it did: every notebook and
+    # every preflight was looking at a pipeline with no MSA in it.
+    #
+    # The TRAIN dropout rate: an audit steps through the corpus a training
+    # run draws from, so it should see what that run's samples look like.
+    try:
+        msa_cfg = configs.data.msa
+    except (AttributeError, KeyError):
+        msa_cfg = None
+    if msa_cfg is not None and getattr(msa_cfg, "enable_prot_msa", False):
+        from mol.data.pipeline.dataset import get_msa_featurizer
+
+        params["msa_featurizer"] = get_msa_featurizer(
+            configs, cropping_source if not declared else dataset_name,
+            "train")
+        params["msa_column_dropout"] = float(
+            msa_cfg.get("column_dropout", 0.0) or 0.0)
+
     if strict:
         params["random_sample_if_failed"] = False
     return params

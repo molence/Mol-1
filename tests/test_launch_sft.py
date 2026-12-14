@@ -32,7 +32,8 @@ SPEC = REPO / "config" / "train" / "generator.yaml"
 def _args(**kwargs) -> argparse.Namespace:
     defaults = dict(spec=SPEC, set=[], num_workers=None, gpus_per_worker=None,
                     run_name="00000001_test", dry_run=False, max_failures=0,
-                    storage_path=None, smoke=False, target="ray", address=None)
+                    storage_path=None, smoke=False, target="ray", address=None,
+                    instance_type=None, accelerator_type=None)
     defaults.update(kwargs)
     return argparse.Namespace(**defaults)
 
@@ -163,16 +164,62 @@ class TestValidators:
             "loss.weight.design_sequence": 0, "load_strict": False,
             "design_sequence_head.enable": False, "lora.enable": False})
 
-    def test_design_run_with_prot_msa_is_refused(self):
+    def test_design_run_with_prot_msa_and_no_mask_is_refused(self):
         """
         The MSA profile carries the native residue at every blanked position,
         so the head can copy the answer and sequence_loss collapses. The
         curve looks better, which is why this is an error not a warning.
+
+        The refusal is keyed on the MASK now that `mol.design.msa_mask`
+        closes the leak -- turning the mask off is the mistake.
         """
         with pytest.raises(LaunchConfigError, match="read the answer off it"):
             sft.check_design_consistency({
                 "data.design.enable": True, "data.msa.enable_prot_msa": True,
+                "data.design.msa_mask": False,
                 "design_sequence_head.enable": True, "load_strict": False})
+
+    def test_design_run_with_prot_msa_and_the_mask_is_allowed(self):
+        # The configuration the repo now wants. It must not raise.
+        sft.check_design_consistency({
+            "data.design.enable": True, "data.msa.enable_prot_msa": True,
+            "data.design.msa_mask": True, "data.msa.column_dropout": 0.05,
+            "design_sequence_head.enable": True, "load_strict": False})
+
+    def test_the_mask_defaults_on_so_an_unset_flag_is_allowed(self):
+        # `data.design.msa_mask` defaults True in mol/config/data.py, so a
+        # flags dict that never mentions it is the safe case, not the leak.
+        sft.check_design_consistency({
+            "data.design.enable": True, "data.msa.enable_prot_msa": True,
+            "design_sequence_head.enable": True, "load_strict": False})
+
+    def test_templates_with_design_warn(self, caplog):
+        # Nothing masks a template at a designed position, so it hands the
+        # model a homolog's backbone over the span design_rmsd grades.
+        with caplog.at_level("WARNING"):
+            sft.check_design_consistency({
+                "data.design.enable": True,
+                "data.template.enable_prot_template": True,
+                "design_sequence_head.enable": True, "load_strict": False})
+        assert "backbone" in caplog.text
+
+    def test_templates_off_does_not_warn(self, caplog):
+        with caplog.at_level("WARNING"):
+            sft.check_design_consistency({
+                "data.design.enable": True,
+                "data.template.enable_prot_template": False,
+                "design_sequence_head.enable": True, "load_strict": False})
+        assert "backbone" not in caplog.text
+
+    def test_masking_without_dropout_warns_but_runs(self, caplog):
+        # A quality knob, not a correctness one: 0.0 is legitimate for an
+        # experiment that wants the mask isolated.
+        with caplog.at_level("WARNING"):
+            sft.check_design_consistency({
+                "data.design.enable": True, "data.msa.enable_prot_msa": True,
+                "data.msa.column_dropout": 0.0,
+                "design_sequence_head.enable": True, "load_strict": False})
+        assert "column_dropout" in caplog.text
 
     def test_the_shipped_spec_has_msas_and_templates_off(self):
         spec, _ = sft.build_spec(_args())
@@ -1069,3 +1116,198 @@ class TestTheCropMixPinIsAnnouncedAtSubmit:
     def test_it_does_not_block_the_submit(self, caplog):
         """A pin is not a misconfiguration: it must warn and let the job go."""
         self._warnings(caplog, **{"data.design.task_mode": "generate"})
+
+
+# --------------------------------------------------------------------------
+# resume is resolved per ATTEMPT, in the worker
+# --------------------------------------------------------------------------
+
+class TestWorkerSideResume:
+    """`build_config` runs once on the driver; `train_fn` runs on every
+    attempt. xid 469 proved the difference matters: submitted with an empty
+    checkpoint directory, it trained to step ~190, wrote `99.pt` and
+    `199.pt`, was preempted, and its Ray-internal retry replayed the frozen
+    `resume_from: None` and started again from `mol-1-base.pt` at step 0.
+    `--max-failures` bought restarts that silently discarded progress.
+    """
+
+    @staticmethod
+    def _run(config):
+        """Call `train_fn` with the trainer stubbed, returning its argv."""
+        import mol.runner.train as train_module
+
+        seen = {}
+        original = train_module.main
+        train_module.main = lambda: seen.update(argv=list(sys.argv))
+        try:
+            sft.train_fn(config)
+        finally:
+            train_module.main = original
+        argv = seen["argv"][1:]
+        return dict(zip(argv[::2], argv[1::2]))
+
+    def _config(self, tmp_path, run_name="00000469_exclude_fake",
+                resume_from=None):
+        return {
+            "argv": ["--base_dir", str(tmp_path), "--run_name", run_name,
+                     "--load_checkpoint_path", "/weights/mol-1-base.pt"],
+            "env": {},
+            "resume_from": resume_from,
+            "flags": {"base_dir": str(tmp_path), "run_name": run_name},
+        }
+
+    def test_a_retry_resumes_from_a_checkpoint_the_driver_never_saw(
+            self, tmp_path):
+        """The 469 bug, pinned.
+
+        The frozen config says None because the run had no checkpoint when
+        it was SUBMITTED. By the time the retry starts, 199.pt exists.
+        """
+        ckpt = tmp_path / "00000469_exclude_fake" / "checkpoints"
+        ckpt.mkdir(parents=True)
+        for step in (99, 199):
+            (ckpt / f"{step}.pt").touch()
+
+        seen = self._run(self._config(tmp_path, resume_from=None))
+        assert seen["--load_checkpoint_path"].endswith("199.pt")
+        assert seen["--load_params_only"] == "false"
+
+    def test_the_first_attempt_is_unchanged(self, tmp_path):
+        """No checkpoints yet: the base weights in argv still win."""
+        seen = self._run(self._config(tmp_path, resume_from=None))
+        assert seen["--load_checkpoint_path"] == "/weights/mol-1-base.pt"
+        assert "--load_params_only" not in seen
+
+    def test_a_stale_driver_answer_does_not_out_rank_the_worker(
+            self, tmp_path):
+        """The driver resolved 100.pt; two attempts later 300.pt exists."""
+        ckpt = tmp_path / "00000469_exclude_fake" / "checkpoints"
+        ckpt.mkdir(parents=True)
+        for step in (100, 200, 300):
+            (ckpt / f"{step}.pt").touch()
+
+        seen = self._run(self._config(
+            tmp_path, resume_from=str(ckpt / "100.pt")))
+        assert seen["--load_checkpoint_path"].endswith("300.pt")
+
+    def test_the_driver_answer_is_still_honoured_when_the_worker_finds_none(
+            self, tmp_path):
+        """A resume path from somewhere other than this run's own directory
+        -- `--xid` reuse writes one -- must survive."""
+        other = tmp_path / "elsewhere.pt"
+        other.touch()
+        seen = self._run(self._config(tmp_path, resume_from=str(other)))
+        assert seen["--load_checkpoint_path"] == str(other)
+        assert seen["--load_params_only"] == "false"
+
+    def test_an_ema_copy_is_never_resumed_from(self, tmp_path):
+        ckpt = tmp_path / "00000469_exclude_fake" / "checkpoints"
+        ckpt.mkdir(parents=True)
+        (ckpt / "199.pt").touch()
+        (ckpt / "299_ema_0.999.pt").touch()
+        seen = self._run(self._config(tmp_path, resume_from=None))
+        assert seen["--load_checkpoint_path"].endswith("199.pt")
+
+    def test_a_config_without_flags_still_runs(self, tmp_path):
+        """An older frozen payload, or a hand-built one, has no `flags`.
+        It must fall back rather than raise -- this runs on every worker."""
+        config = self._config(tmp_path)
+        del config["flags"]
+        seen = self._run(config)
+        assert seen["--load_checkpoint_path"] == "/weights/mol-1-base.pt"
+
+    def test_build_config_carries_the_flags_the_worker_needs(self, tmp_path):
+        spec, argv = sft.build_spec(
+            _args(set=[f"base_dir={tmp_path}"], run_name="sft"))
+        config = sft.build_config(spec, argv)
+        assert config["flags"]["base_dir"] == str(tmp_path)
+        assert config["flags"]["run_name"] == "sft"
+
+
+# --------------------------------------------------------------------------
+# pinning workers to a node shape
+# --------------------------------------------------------------------------
+
+class TestWorkerPlacement:
+    """`--instance-type` and `--accelerator-type`.
+
+    The cluster this was written against offers only `A100-40G`
+    (`ray status`: `accelerator_type:A100-40G`,
+    `anyscale/node-group:1xa100-40gb-12cpu-85gb`) and `ScalingConfig` asked
+    for nothing but `{"GPU": n}`, so a job took whatever GPU node existed.
+    These two flags are the lever for saying which.
+    """
+
+    def _spec(self, **kw):
+        from dfutils.launch.spec import RunSpec
+
+        kw.setdefault("gpus_per_worker", 1)
+        return RunSpec(name="x", num_workers=2, **kw)
+
+    def test_no_constraint_is_byte_identical_to_before(self):
+        """The default must not change what any existing run requests."""
+        assert sft.worker_resources(self._spec()) == {"GPU": 1.0}
+
+    def test_a_cpu_worker_still_asks_for_nothing(self):
+        """`ScalingConfig` distinguishes {} from absent; a CPU smoke test
+        must keep requesting no resources at all."""
+        assert sft.worker_resources(self._spec(gpus_per_worker=0)) is None
+
+    def test_an_instance_type_adds_the_node_group_resource(self):
+        got = sft.worker_resources(self._spec(instance_type="1xa100-80gb"))
+        assert got == {"GPU": 1.0,
+                       "anyscale/node-group:1xa100-80gb": sft.NODE_GROUP_SHARE}
+
+    def test_the_node_group_share_is_a_sliver_not_a_whole_unit(self):
+        """A node group advertises one unit per NODE. Asking for a whole
+        unit would let only one worker onto a multi-GPU node; the GPU count
+        is what should ration placement."""
+        assert 0 < sft.NODE_GROUP_SHARE < 1
+
+    def test_accelerator_type_is_not_a_resource(self):
+        """It goes to `ScalingConfig(accelerator_type=...)`, which renders
+        its own `accelerator_type:` resource. Adding one here too would
+        double-count it."""
+        got = sft.worker_resources(self._spec(accelerator_type="A100-80G"))
+        assert got == {"GPU": 1.0}
+
+    def test_both_constraints_compose(self):
+        from ray.train import ScalingConfig
+
+        spec = self._spec(instance_type="ng-80", accelerator_type="A100-80G")
+        scaling = ScalingConfig(
+            num_workers=spec.num_workers, use_gpu=True,
+            resources_per_worker=sft.worker_resources(spec),
+            accelerator_type=spec.accelerator_type)
+        total = scaling.total_resources
+        assert total["GPU"] == 2.0
+        assert "anyscale/node-group:ng-80" in total
+        assert "accelerator_type:A100-80G" in total
+
+    def test_the_cli_reaches_the_spec(self):
+        spec, _ = sft.build_spec(_args(
+            set=[], instance_type="1xa100-80gb-12cpu-170gb",
+            accelerator_type="A100-80G"))
+        assert spec.instance_type == "1xa100-80gb-12cpu-170gb"
+        assert spec.accelerator_type == "A100-80G"
+
+    def test_an_empty_cli_value_clears_a_spec_pin(self):
+        """`--instance-type ''` must CLEAR, not request a node group named
+        "". That is also what a shell gives when a variable is unset."""
+        spec, _ = sft.build_spec(_args(set=[], instance_type=""))
+        assert spec.instance_type is None
+
+    def test_omitting_the_flags_leaves_the_spec_alone(self):
+        """Read against the SPEC's own values, not hardcoded None.
+
+        The shipped spec may legitimately pin a node shape -- it does now
+        (`accelerator_type: A100-80G`). Asserting None here pinned the
+        YAML's current contents rather than the behaviour under test,
+        which is that omitting the CLI flags overrides nothing.
+        """
+        from dfutils.launch.spec import RunSpec
+
+        shipped = RunSpec.from_yaml(SPEC, list_keys=sft.LIST_FLAGS)
+        spec, _ = sft.build_spec(_args(set=[]))
+        assert spec.instance_type == shipped.instance_type
+        assert spec.accelerator_type == shipped.accelerator_type

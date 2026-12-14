@@ -67,6 +67,14 @@ def entrypoint(args: argparse.Namespace, run_name: str) -> str:
         parts += ["--num-workers", str(args.num_workers)]
     if args.gpus_per_worker is not None:
         parts += ["--gpus-per-worker", str(args.gpus_per_worker)]
+    # Forwarded to the WORKER entrypoint, because `ScalingConfig` is built
+    # there (`mol.launch.sft.run_ray`) and not here. Omitted when None so
+    # the spec's own value stands; an empty string is forwarded, because
+    # that is how the spec's value is cleared.
+    if getattr(args, "instance_type", None) is not None:
+        parts += ["--instance-type", args.instance_type]
+    if getattr(args, "accelerator_type", None) is not None:
+        parts += ["--accelerator-type", args.accelerator_type]
     if args.max_failures:
         parts += ["--max-failures", str(args.max_failures)]
     # Only meaningful alongside a retry budget, and the worker is where the
