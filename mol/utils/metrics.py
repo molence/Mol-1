@@ -33,6 +33,51 @@ common_aggregator = {
 }
 
 
+def to_host(values):
+    """Bring a dict of metric values to the host in ONE transfer per dtype.
+
+    `SimpleMetricAggregator.add` calls `.item()` on every scalar it is
+    given, and each `.item()` on a CUDA tensor is a
+    `cudaStreamSynchronize`: it drains the launch queue and stops the CPU
+    running ahead of the GPU. One or two of those a step is nothing. A
+    codebook run emits ~76 keys from `mol.design.readout.codebook_recovery`
+    -- three per residue class -- plus the design RMSDs plus the eleven
+    folding losses, so the loop in `train_step` was paying ~90 of them
+    every step, in the middle of the step, for numbers that are only read
+    once per `log_interval`.
+
+    `codebook_recovery` already avoids a sync per class internally (see the
+    `bincount` note there); this is the other half of the same fix, since
+    `add` put them straight back.
+
+    Grouped by `(device, dtype)` and stacked, so the values that cross the
+    boundary are bit-identical to what `.item()` returned -- a stacked
+    float32 tensor converts to Python floats exactly as a scalar one does.
+    Non-scalar and non-tensor entries are passed through untouched for
+    `add` to handle as before; metrics are overwhelmingly scalars, so this
+    leaves nothing material on the table.
+
+    Returns a NEW dict. The input is not mutated, because `loss_dict` is
+    still read for other purposes by the caller.
+    """
+    grouped = {}
+    for key, value in values.items():
+        if isinstance(value, torch.Tensor) and value.dim() == 0:
+            grouped.setdefault((value.device, value.dtype), []).append(key)
+    if not grouped:
+        return dict(values)
+
+    out = dict(values)
+    for keys in grouped.values():
+        if len(keys) == 1:
+            # Stacking one value buys nothing and costs a kernel launch.
+            out[keys[0]] = values[keys[0]].item()
+            continue
+        stacked = torch.stack([values[k].detach() for k in keys])
+        out.update(zip(keys, stacked.cpu().tolist()))
+    return out
+
+
 class SimpleMetricAggregator(object):
     """A quite simple metrics calculator that only do simple metrics aggregation."""
 

@@ -1209,6 +1209,16 @@ class BaseSingleDataset(Dataset):
         # REAL template -- `make_dummy_feature` fabricates the same keys
         # for a sample that has none, and masking a fabrication would
         # report work that did not happen.
+        # DIAGNOSTIC, off by default. Blanks the identity of tokens around
+        # the designed span without touching `design_mask`, so the same
+        # residues are still scored -- see mol/design/context_ablation.py.
+        radius = int((self.design_configs or {}).get("context_ablation_radius", 0) or 0)
+        if radius > 0 and (self.design_configs or {}).get("enable", False):
+            from mol.design import context_ablation
+
+            for key, value in context_ablation.apply(features_dict, radius).items():
+                features_dict[key] = torch.tensor([value])
+
         if has_template and self.template_mask_designed:
             from mol.design import template_mask
 

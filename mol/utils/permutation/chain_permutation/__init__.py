@@ -97,15 +97,22 @@ def run(
 
         else:
             """Optimize the chain assignment on all chains"""
-            output_dict, log_dict, permute_pred_indices, permute_label_indices = (
-                correct_symmetric_chains(
-                    pred_dict={**input_feature_dict, "coordinate": pred_coord},
-                    label_full_dict=label_full_dict,
-                    max_num_chains=max_num_chains,
-                    permute_label=permute_label,
-                    **kwargs,
+            # A named span in the profiler trace. Chain permutation is a
+            # long stretch of small tensor ops with no distinctive kernel of
+            # its own, so without a marker its cost is spread across
+            # `aten::index` and `aten::argsort` rows that the rest of the
+            # step also uses, and the trace cannot answer "how much of this
+            # step is permutation". Free when not profiling.
+            with torch.profiler.record_function("chain_permutation"):
+                output_dict, log_dict, permute_pred_indices, permute_label_indices = (
+                    correct_symmetric_chains(
+                        pred_dict={**input_feature_dict, "coordinate": pred_coord},
+                        label_full_dict=label_full_dict,
+                        max_num_chains=max_num_chains,
+                        permute_label=permute_label,
+                        **kwargs,
+                    )
                 )
-            )
 
     except Exception as e:
         error_message = f"{e}:\n{traceback.format_exc()}"

@@ -37,6 +37,16 @@ class TestWeightedRigidAlign(unittest.TestCase):
         batch_dims = (4,)
         num_atom = 56
 
+        # BEFORE the draws, not after them. `seed_everything` used to sit
+        # below `x` and `x_target`, so those two came from whatever state
+        # the preceding test file happened to leave in the global RNG --
+        # and the assertions below run a Kabsch fit to `atol=1e-5`, which a
+        # near-degenerate draw does not meet. Measured over 40 different
+        # preceding states, this failed on 5 of them: a 12% flake that
+        # moved whenever an unrelated test started or stopped drawing from
+        # `torch.randn`. Seeding first makes the inputs the test's own.
+        seed_everything(42, True)
+
         x = (
             torch.randn(size=(*batch_dims, num_atom, 3))
             + torch.rand(size=(*batch_dims, num_atom, 3))
@@ -46,7 +56,6 @@ class TestWeightedRigidAlign(unittest.TestCase):
             + torch.rand(size=(*batch_dims, num_atom, 3))
         ).to(self.device)
 
-        seed_everything(42, True)
         weight = torch.rand(size=(*batch_dims, num_atom)).to(self.device)
         mask = torch.rand(size=(*batch_dims, num_atom)).to(self.device) > 0.85
         mask2 = torch.rand(size=(*batch_dims, num_atom)).to(self.device) > 0.5

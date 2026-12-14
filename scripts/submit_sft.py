@@ -45,6 +45,15 @@ from dfutils.versioning import mint_id  # noqa: E402
 from mol.launch.sft import (  # noqa: E402
     add_common_args, build_spec, check_biotite_pin)
 
+#: Steps `--profile` records when given no number.
+#:
+#: ONE. xid 504 asked for 8 and the worker was OOM-killed summarising them
+#: -- 9.5 GB of events on a 162 GB node. A single step of this model is
+#: already hundreds of thousands of kernel launches, which is plenty for an
+#: operator table, and the table is the thing that gets read.
+PROFILE_DEFAULT_STEPS = 1
+
+
 def entrypoint(args: argparse.Namespace, run_name: str) -> str:
     """
     The command the cluster runs: train_sft.py, with our own arguments.
@@ -195,6 +204,14 @@ def main(argv_in: Optional[list[str]] = None) -> int:
     parser.add_argument("--smoke", action="store_true",
                         help="submit a job that only resolves and prints the "
                              "spec -- proves the submit path without training")
+    parser.add_argument("--profile", type=int, default=None, metavar="STEPS",
+                        nargs="?", const=PROFILE_DEFAULT_STEPS,
+                        help=f"record STEPS training steps with torch.profiler "
+                             f"(default {PROFILE_DEFAULT_STEPS}) and print the "
+                             f"operator table. Shorthand for --set "
+                             f"profile_steps=STEPS; --set profile_start=N moves "
+                             f"the window, --set profile_trace=true also writes "
+                             f"a chrome trace (gigabytes -- see profiling.py)")
     # Both write `args.pip`, so build_spec reads one value: a list replaces
     # the spec's `job.pip` outright, and `--no-pip` empties it. `None` --
     # neither flag given -- leaves the YAML alone. Mutually exclusive
@@ -220,6 +237,14 @@ def main(argv_in: Optional[list[str]] = None) -> int:
     run_name = f"{xid}_{args.name}"
     args.run_name = run_name
     args.set = list(args.set) + [f"wandb_id={xid}"]
+
+    # Expanded into `--set` rather than carried as its own argument, so it
+    # travels to the worker through the forwarding that already exists and
+    # lands in the recorded submit command. `profile_start` is NOT set here:
+    # the config default already skips the unrepresentative first steps, and
+    # a run that wants a different window says so with --set.
+    if args.profile:
+        args.set = args.set + [f"profile_steps={int(args.profile)}"]
 
     # Resolve the spec exactly as the cluster will, so validation and the dry
     # run describe the run that is actually about to happen.

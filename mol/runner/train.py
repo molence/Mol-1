@@ -41,7 +41,8 @@ from mol.model import lora
 from mol.model.mol import Mol
 from mol.utils.distributed import DIST_WRAPPER, assert_replicas_agree
 from mol.utils.lr_scheduler import FinetuneLRScheduler, get_lr_scheduler
-from mol.utils.metrics import SimpleMetricAggregator
+from mol.utils.metrics import SimpleMetricAggregator, to_host
+from mol.utils.profiling import StepProfiler
 from mol.utils.permutation.permutation import SymmetricPermutation
 from mol.utils.seed import seed_everything
 from mol.utils.torch_utils import autocasting_disable_decorator, to_device
@@ -505,7 +506,7 @@ class MolTrainer(object):
         """
         feats = batch.get("input_feature_dict") or {}
         for key in ("msa_masked_designed", "msa_masked_random",
-                    "template_masked_designed"):
+                    "template_masked_designed", "context_ablated"):
             value = feats.get(key)
             if value is not None:
                 self.train_metric_wrapper.add(
@@ -885,8 +886,10 @@ class MolTrainer(object):
                     if hidden is not None:
                         simple_metrics[stat] = float(hidden.reshape(-1)[0])
 
-                # Update metric aggregator
-                for key, value in simple_metrics.items():
+                # Update metric aggregator. `to_host` for the same reason as
+                # the training path: one transfer rather than one `.item()`
+                # per key, and an eval set carries the same ~90 keys.
+                for key, value in to_host(simple_metrics).items():
                     # Same shortening on the eval side, so a reader can put
                     # `design/recovery` next to `eval/recovery` and see one
                     # quantity rather than two spellings of it.
@@ -979,12 +982,19 @@ class MolTrainer(object):
 
         self.log_msa_mask_stats(batch)
 
-        for key, value in loss_dict.items():
-            # The filter runs on the ORIGINAL key: every design sub-metric
-            # happens to contain "loss" via its prefix, and renaming first
-            # would drop `recovery` and `n_residues` entirely.
-            if "loss" not in key and not is_readout_key(key):
-                continue
+        # One host transfer for the whole dict instead of one `.item()` per
+        # key inside `add`. A codebook run logs ~90 scalars a step and each
+        # sync stalls the CPU's run-ahead; see `mol.utils.metrics.to_host`.
+        # Filtered first so the transfer carries only what is logged.
+        with torch.profiler.record_function("metric_logging"):
+            logged = to_host({
+                key: value for key, value in loss_dict.items()
+                # The filter runs on the ORIGINAL key: every design
+                # sub-metric happens to contain "loss" via its prefix, and
+                # renaming first would drop `recovery` and `n_residues`.
+                if "loss" in key or is_readout_key(key)
+            })
+        for key, value in logged.items():
             renamed = design_metric_name(key)
             if renamed is None:
                 self.train_metric_wrapper.add(key, value, namespace="train")
@@ -1032,6 +1042,17 @@ class MolTrainer(object):
             else None
         )
 
+        # Off unless `profile_steps` is set; see `mol.utils.profiling`. It
+        # starts itself on the first `step()` and closes itself when its
+        # window ends, so nothing here is built or called when disabled.
+        profiler = StepProfiler(
+            steps=self.configs.get("profile_steps", 0),
+            start=self.configs.get("profile_start", 0),
+            out_dir=os.path.join(self.run_dir, "profile"),
+            enabled=DIST_WRAPPER.rank == 0,
+            export_trace=self.configs.get("profile_trace", False),
+            printer=self.print,
+        )
         while True:
             for batch in self.train_dl:
                 # BEFORE the step, so "eval at step k" scores the model that
@@ -1110,6 +1131,10 @@ class MolTrainer(object):
                 self.global_step += 1
                 if self.global_step % self.iters_to_accumulate == 0:
                     self.step += 1
+                    # On the OPTIMIZER step, not the micro-batch, so a
+                    # profile window means the same thing whatever
+                    # `iters_to_accumulate` is.
+                    profiler.step()
                     if progress is not None:
                         progress.update(1)
 
@@ -1118,6 +1143,10 @@ class MolTrainer(object):
                     break
             if self.step >= self.configs.max_steps:
                 break
+        # A run that ends before the window closes -- max_steps below
+        # `profile_start`, or an early break -- still gets whatever was
+        # recorded rather than a missing file.
+        profiler.close()
         if progress is not None:
             progress.close()
 

@@ -152,6 +152,9 @@ data_configs = {
         "interface_bias": 0.5,
         # Blank the MSA where the sequence is blanked. See mol/design/msa_mask.py
         "msa_mask": True,
+        # DIAGNOSTIC: blank identity N residues either side of the designed
+        # span, without designing them. 0 = off. mol/design/context_ablation.py
+        "context_ablation_radius": 0,
         # Blank templates where the sequence is blanked. mol/design/template_mask.py
         "template_mask": True,
         # Residue identity mechanism: "sequence" : "codebook"

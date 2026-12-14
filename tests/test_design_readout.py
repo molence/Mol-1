@@ -220,11 +220,19 @@ class TestNamespacing(unittest.TestCase):
     def test_the_filter_is_wired_to_that_helper(self):
         """The source check the previous version of this test made, kept:
         `is_readout_key` being correct is no use if `train_step` does not
-        call it."""
+        call it.
+
+        Matched loosely on purpose. The exact spelling of the filter has
+        already changed once -- it moved inside the dict comprehension
+        `to_host` is given, so the batched host transfer carries only the
+        keys that are logged -- and pinning the literal line made this fail
+        for a change that kept the wiring intact. What matters is that the
+        helper is consulted where the keys are selected.
+        """
         from pathlib import Path
         source = Path("mol/runner/train.py").read_text()
-        self.assertIn(
-            'if "loss" not in key and not is_readout_key(key):', source)
+        self.assertIn("is_readout_key(key)", source)
+        self.assertIn('"loss" in key or is_readout_key(key)', source)
         self.assertNotIn("namespace=DESIGN_METRIC_NAMESPACE)", source)
 
 

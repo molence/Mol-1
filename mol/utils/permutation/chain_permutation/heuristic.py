@@ -92,6 +92,23 @@ def correct_symmetric_chains(
     assert pred_dict["coordinate"].dim() in [2, 3]
     batch_mode = pred_dict["coordinate"].dim() > 2
 
+    # A blanked chain is not interchangeable with its unblanked twin -- it
+    # differs in restype, atom count, slot padding and the design mask
+    # channel -- so it gets its own entity and can only match itself. That
+    # then lets the symmetry test in `process_input` take the
+    # no-permutation fast path for a pair that is no longer symmetric. See
+    # `mol.design.permutation` for the measurements.
+    #
+    # HERE and not in `process_input`, which is where it used to live: the
+    # answer depends only on `design_mask`, `mol_id` and `entity_mol_id`,
+    # so it is the same for every diffusion sample, and `process_input`
+    # runs once PER SAMPLE. Hoisting it costs nothing and saves ~15 host
+    # syncs per sample. The per-sample dicts below are built with
+    # `{**pred_dict, ...}`, so they inherit the replaced `entity_mol_id`.
+    from mol.design.permutation import isolate_designed_chains
+
+    isolate_designed_chains(pred_dict, label_full_dict)
+
     if not batch_mode:
         (
             best_match,
@@ -237,6 +254,38 @@ def _occurrence_rank(x: torch.Tensor) -> torch.Tensor:
     return rank
 
 
+def _occurrence_span(*tensors: torch.Tensor) -> int:
+    """One more than the highest occurrence rank across `tensors`.
+
+    The radix for :func:`_match_key`. Any value strictly greater than every
+    rank on BOTH sides of a match encodes `(value, rank)` injectively and in
+    the same order, so a span taken once over the whole complex gives
+    bit-identical results to one taken per chain pair -- which is what lets
+    the keys be cached. See :func:`_match_key`.
+
+    Empty tensors contribute nothing rather than raising, so a chain the
+    crop left with no atoms does not take down the span for the rest.
+    """
+    highest = 0
+    for x in tensors:
+        if x.numel():
+            highest = max(highest, int(_occurrence_rank(x).max()))
+    return highest + 1
+
+
+def _match_key(x: torch.Tensor, n_rank: int) -> torch.Tensor:
+    """Pack `(value, occurrence rank)` into one sortable integer.
+
+    With `0 <= rank < n_rank`, `v * n_rank + rank` is strictly monotonic in
+    the pair `(v, rank)` and injective -- so sorting by the key sorts
+    lexicographically, and two keys are equal exactly when both components
+    are. Both facts are what `_select_atoms_by_mol_atom_index` relies on,
+    and both hold for ANY `n_rank` above the highest rank present, which is
+    why the radix can be hoisted out of the per-chain-pair loop.
+    """
+    return x * n_rank + _occurrence_rank(x)
+
+
 class MultiChainPermutation(object):
     """Anchor-based heuristic method.
     Find the best match that maps predicted chains to chains in the true complex.
@@ -250,6 +299,20 @@ class MultiChainPermutation(object):
         self.use_center_rmsd = use_center_rmsd
         self.find_gt_anchor_first = find_gt_anchor_first
         self.accept_it_as_it_is = accept_it_as_it_is
+
+        # Sort keys for `_select_atoms_by_mol_atom_index`, cached per chain.
+        # That function is called O(chains^2) times per sample -- once per
+        # (pred chain, candidate gt chain) pair in
+        # `match_pred_asym_to_gt_asym`, again in `calculate_rmsd`, again in
+        # `build_permuted_indice` -- and recomputed the same two occurrence
+        # ranks and the same argsort on every one of them. The keys depend
+        # only on `mol_atom_index`, which is fixed for the whole call, so
+        # they are built once per chain and reused. Measured 10x faster per
+        # call at 1,200 atoms, before counting the two host syncs per call
+        # that `_occurrence_span` now also avoids.
+        self._n_rank = None
+        self._label_sorted_cache = {}
+        self._pred_key_cache = {}
 
     @staticmethod
     def dict_of_interested_keys(
@@ -296,15 +359,26 @@ class MultiChainPermutation(object):
             pred_dict[key] = pred_dict[key].long()
             label_full_dict[key] = label_full_dict[key].long()
 
-        # A blanked chain is not interchangeable with its unblanked twin --
-        # it differs in restype, atom count, slot padding and the design
-        # mask channel -- so it gets its own entity and can only match
-        # itself. BEFORE the symmetry test below, which is what then takes
-        # the no-permutation fast path for a pair that is no longer
-        # symmetric. See `mol.design.permutation` for the measurements.
-        from mol.design.permutation import isolate_designed_chains
+        # NOTE: `isolate_designed_chains` used to run here. It depends only
+        # on `design_mask`, `mol_id` and `entity_mol_id` -- never on
+        # coordinates -- so in batch mode it produced the identical answer
+        # once per diffusion sample, at ~15 host syncs a time. It now runs
+        # once in `correct_symmetric_chains`, above the sample loop, and the
+        # per-sample dicts inherit the result. Anything calling this class
+        # directly must isolate first; see that call site for why.
 
-        isolate_designed_chains(pred_dict, label_full_dict)
+        # The radix for the match keys, taken ONCE over the whole complex.
+        # Every per-chain `mol_atom_index` is a subset of one of these two
+        # arrays, so a value's occurrence count within a chain can only be
+        # lower -- this is an upper bound for every pair, and `_match_key`
+        # gives the same answer for any upper bound. Computed here, above
+        # the early returns, because `build_permuted_indice` is reached on
+        # those paths too.
+        self._n_rank = _occurrence_span(
+            pred_dict["mol_atom_index"], label_full_dict["mol_atom_index"]
+        )
+        self._label_sorted_cache = {}
+        self._pred_key_cache = {}
 
         # get original unpermuted match
         pred_mol_id = set(torch.unique(pred_dict["mol_id"]).tolist())
@@ -586,9 +660,21 @@ class MultiChainPermutation(object):
         return anchor_pred_asym_id
 
     @staticmethod
-    def _select_atoms_by_mol_atom_index(input_dict: dict, mol_atom_index: torch.Tensor):
+    def _select_atoms_by_mol_atom_index(
+        input_dict: dict,
+        mol_atom_index: torch.Tensor,
+        n_rank: int = None,
+        src_sorted: tuple = None,
+        qry_key: torch.Tensor = None,
+    ):
         """
         Align `input_dict`'s atoms to `mol_atom_index`, POSITION BY POSITION.
+
+        `n_rank`, `src_sorted` and `qry_key` are the cached halves of the
+        match-key construction below; all three default to being computed
+        here, which is what the two-argument form does and what every test
+        calls. `MultiChainPermutation._select_label_asym` supplies them from
+        a per-chain cache -- see that method for why they can be hoisted.
 
         The caller compares a predicted chain against each candidate
         ground-truth chain of the same entity, and then indexes BOTH with
@@ -663,13 +749,21 @@ class MultiChainPermutation(object):
         # one deterministic order, and prediction and label are gathered
         # from the same array. With no duplicates every rank is 0 and this
         # reduces to the previous behaviour exactly.
-        n_rank = max(int(_occurrence_rank(source).max()),
-                     int(_occurrence_rank(mol_atom_index).max())) + 1
-        src_key = source * n_rank + _occurrence_rank(source)
-        qry_key = mol_atom_index * n_rank + _occurrence_rank(mol_atom_index)
+        #
+        # The radix and the two keys are hoisted out of the caller's
+        # chain-pair loop when it supplies them; recomputed here otherwise.
+        # `_occurrence_span` explains why any sufficiently large radix gives
+        # the same answer, which is what makes the cache sound.
+        if n_rank is None:
+            n_rank = _occurrence_span(source, mol_atom_index)
+        if src_sorted is None:
+            src_key = _match_key(source, n_rank)
+            order = torch.argsort(src_key)
+            src_sorted = (order, src_key[order])
+        if qry_key is None:
+            qry_key = _match_key(mol_atom_index, n_rank)
 
-        order = torch.argsort(src_key)
-        ordered = src_key[order]
+        order, ordered = src_sorted
         position = torch.searchsorted(ordered, qry_key)
         position = position.clamp(max=len(ordered) - 1)
         gather = order[position]
@@ -687,6 +781,46 @@ class MultiChainPermutation(object):
         # rewrite is that it no longer has to hold everywhere.
         assert (out_dict["mol_atom_index"][found] == mol_atom_index[found]).all()
         return out_dict
+
+    def _label_sorted(self, gt_asym_id: int) -> tuple:
+        """`(order, sorted key)` for a ground-truth chain, built once."""
+        cached = self._label_sorted_cache.get(gt_asym_id)
+        if cached is None:
+            key = _match_key(
+                self.label_asym_dict[gt_asym_id]["mol_atom_index"], self._n_rank
+            )
+            order = torch.argsort(key)
+            cached = (order, key[order])
+            self._label_sorted_cache[gt_asym_id] = cached
+        return cached
+
+    def _pred_key(self, pred_asym_id: int) -> torch.Tensor:
+        """Match key for a predicted chain, built once."""
+        cached = self._pred_key_cache.get(pred_asym_id)
+        if cached is None:
+            cached = _match_key(
+                self.pred_asym_dict[pred_asym_id]["mol_atom_index"], self._n_rank
+            )
+            self._pred_key_cache[pred_asym_id] = cached
+        return cached
+
+    def _select_label_asym(self, gt_asym_id: int, pred_asym_id: int) -> dict:
+        """Ground-truth chain `gt_asym_id` aligned to predicted chain's atoms.
+
+        The cached form of `_select_atoms_by_mol_atom_index`, and the one
+        every call inside the matching loops should use. Only the KEYS are
+        cached, never the result: `compute_best_match_heuristic` writes a
+        fresh `aligned_coordinate` into every label chain on each anchor
+        iteration, so the gathered values change while `mol_atom_index` --
+        and therefore the key -- does not.
+        """
+        return self._select_atoms_by_mol_atom_index(
+            self.label_asym_dict[gt_asym_id],
+            self.pred_asym_dict[pred_asym_id]["mol_atom_index"],
+            n_rank=self._n_rank,
+            src_sorted=self._label_sorted(gt_asym_id),
+            qry_key=self._pred_key(pred_asym_id),
+        )
 
     def compute_best_match_heuristic(self):
         """
@@ -730,10 +864,7 @@ class MultiChainPermutation(object):
                 gt_anchor, pred_anchor = anchor_k, anchor_pred_asym_id
 
             # Find atoms in GT chain to match atoms in predicted chain (which could be cropped)
-            gt_anchor_dict = MultiChainPermutation._select_atoms_by_mol_atom_index(
-                self.label_asym_dict[gt_anchor],
-                mol_atom_index=self.pred_asym_dict[pred_anchor]["mol_atom_index"],
-            )
+            gt_anchor_dict = self._select_label_asym(gt_anchor, pred_anchor)
 
             # Align GT Anchor to Pred Anchor
             mask = gt_anchor_dict["coordinate_mask"].bool()  # use GT coordinate_mask
@@ -812,9 +943,7 @@ class MultiChainPermutation(object):
         """
 
         pred_asym_dict = self.pred_asym_dict[pred_asym_id]
-        label_asym_dict = MultiChainPermutation._select_atoms_by_mol_atom_index(
-            self.label_asym_dict[gt_asym_id], pred_asym_dict["mol_atom_index"]
-        )
+        label_asym_dict = self._select_label_asym(gt_asym_id, pred_asym_id)
         mask = label_asym_dict["coordinate_mask"].bool()
         if not mask.any():
             return 0.0
@@ -853,9 +982,7 @@ class MultiChainPermutation(object):
                 gt_asym_id = gt_asym_id.item()
 
             # Select cropped atoms by comparing to mol_atom_index in prediction
-            label_asym_dict = MultiChainPermutation._select_atoms_by_mol_atom_index(
-                self.label_asym_dict[gt_asym_id], pred_asym_dict["mol_atom_index"]
-            )
+            label_asym_dict = self._select_label_asym(gt_asym_id, pred_asym_id)
             mask = label_asym_dict["coordinate_mask"].bool()
 
             if not mask.any():
@@ -881,7 +1008,10 @@ class MultiChainPermutation(object):
 
     @staticmethod
     def build_permuted_indice(
-        pred_dict: dict, label_full_dict: dict, best_match: dict[int, int]
+        pred_dict: dict,
+        label_full_dict: dict,
+        best_match: dict[int, int],
+        n_rank: int = None,
     ):
         """
         Build permutation indices from the pred-gt chain mapping.
@@ -889,6 +1019,11 @@ class MultiChainPermutation(object):
             pred_dict (dict): A dictionary containing the predicted coordinates.
             label_full_dict (dict): A dictionary containing the true coordinates and their masks.
             best_match (dict[int, int]): {pred_mol_id: gt_mol_id} best match between pred asym chains and gt asym chains
+            n_rank (int, optional): match-key radix from `_occurrence_span`,
+                taken once over the whole complex. Passing it keeps the two
+                host syncs it would otherwise cost PER CHAIN out of the loop
+                below. None recomputes per chain, which is what a direct
+                caller outside `__call__` gets.
 
         Returns:
             indices (torch.Tensor): Permutation indices.
@@ -914,6 +1049,7 @@ class MultiChainPermutation(object):
                     "indices": full_indices[gt_mask],
                 },
                 mol_atom_index,
+                n_rank=n_rank,
             )
             # An atom of the predicted chain with no counterpart in the
             # MATCHED ground-truth chain has no permuted target: the two
@@ -1009,7 +1145,9 @@ class MultiChainPermutation(object):
             Either the structure does not contain symmetric chains, or
             there are too many chains so that the algorithm gives up.
             """
-            indices = self.build_permuted_indice(pred_dict, label_full_dict, match)
+            indices = self.build_permuted_indice(
+                pred_dict, label_full_dict, match, n_rank=self._n_rank
+            )
             pred_indices = torch.argsort(indices)
             return match, pred_indices, indices, {"has_sym_chain": False}
 
@@ -1018,7 +1156,7 @@ class MultiChainPermutation(object):
         best_match = self.compute_best_match_heuristic()
 
         permuted_indices = self.build_permuted_indice(
-            pred_dict, label_full_dict, best_match
+            pred_dict, label_full_dict, best_match, n_rank=self._n_rank
         )
 
         log_dict = {
@@ -1035,7 +1173,7 @@ class MultiChainPermutation(object):
 
         # Compare rmsd before/after permutation
         unpermuted_indices = self.build_permuted_indice(
-            pred_dict, label_full_dict, self.unpermuted_match
+            pred_dict, label_full_dict, self.unpermuted_match, n_rank=self._n_rank
         )
 
         permuted_rmsd = self.aligned_rmsd(pred_dict, label_full_dict, permuted_indices)

@@ -36,6 +36,9 @@ basic_configs = {
     "checkpoint_interval": -1,
     "keep_last_checkpoints": 5,  # per series; 0 keeps every one
     "design_dump_interval": 0,  # steps between design CIF dumps; 0 disables
+    "profile_steps": 0,  # steps to record with torch.profiler; 0 disables
+    "profile_start": 20,  # steps to run before recording starts
+    "profile_trace": False,  # also write a chrome trace; large, see profiling.py
     # Steps at which to evaluate, on top of `eval_interval`. "At step k"
     # means the model that has taken k steps, so [0] evaluates the
     # untrained starting point -- the baseline every later eval number is
