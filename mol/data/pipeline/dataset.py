@@ -489,6 +489,20 @@ class BaseSingleDataset(Dataset):
         return bool(cfg.get("msa_mask", True))
 
     @property
+    def template_mask_designed(self) -> bool:
+        """Should the templates be blanked where the sequence is blanked?
+
+        Defaults to ON whenever design is on, like `msa_mask_designed`. A
+        template is a solved structure of a relative, so across the
+        designed span it is a photograph of the backbone the model is
+        being asked to invent. See `mol.design.template_mask`.
+        """
+        cfg = self.design_configs
+        if cfg is None or not cfg.get("enable", False):
+            return False
+        return bool(cfg.get("template_mask", True))
+
+    @property
     def msa_column_dropout(self) -> float:
         """Share of extra MSA columns to blank, on EVERY sample.
 
@@ -1153,6 +1167,7 @@ class BaseSingleDataset(Dataset):
         # Make dummy features for not implemented features
         dummy_feats = []
         has_msa = len(msa_features) > 0
+        has_template = len(template_features) > 0
         if len(msa_features) == 0:
             dummy_feats.append("msa")
         else:
@@ -1186,6 +1201,18 @@ class BaseSingleDataset(Dataset):
                     derive(self.seed, self.epoch, self.name, idx, "msa_mask")
                 ),
             )
+            for key, value in stats.items():
+                features_dict[key] = torch.tensor([value])
+
+        # And from the templates. Same placement and the same reason: the
+        # dtypes are settled and `design_mask` is beside them. Gated on a
+        # REAL template -- `make_dummy_feature` fabricates the same keys
+        # for a sample that has none, and masking a fabrication would
+        # report work that did not happen.
+        if has_template and self.template_mask_designed:
+            from mol.design import template_mask
+
+            stats = template_mask.apply(features_dict, mask_designed=True)
             for key, value in stats.items():
                 features_dict[key] = torch.tensor([value])
         labels_dict = data_type_transform(feat_or_label_dict=labels_dict)

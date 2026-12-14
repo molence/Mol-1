@@ -193,23 +193,35 @@ class TestValidators:
             "data.design.enable": True, "data.msa.enable_prot_msa": True,
             "design_sequence_head.enable": True, "load_strict": False})
 
-    def test_templates_with_design_warn(self, caplog):
-        # Nothing masks a template at a designed position, so it hands the
-        # model a homolog's backbone over the span design_rmsd grades.
-        with caplog.at_level("WARNING"):
+    def test_templates_with_design_and_no_mask_is_refused(self):
+        # A template is a photograph of the backbone design_rmsd grades.
+        with pytest.raises(LaunchConfigError, match="photograph of the backbone"):
             sft.check_design_consistency({
                 "data.design.enable": True,
                 "data.template.enable_prot_template": True,
+                "data.design.template_mask": False,
                 "design_sequence_head.enable": True, "load_strict": False})
-        assert "backbone" in caplog.text
 
-    def test_templates_off_does_not_warn(self, caplog):
-        with caplog.at_level("WARNING"):
-            sft.check_design_consistency({
-                "data.design.enable": True,
-                "data.template.enable_prot_template": False,
-                "design_sequence_head.enable": True, "load_strict": False})
-        assert "backbone" not in caplog.text
+    def test_templates_with_design_and_the_mask_is_allowed(self):
+        sft.check_design_consistency({
+            "data.design.enable": True,
+            "data.template.enable_prot_template": True,
+            "data.design.template_mask": True,
+            "design_sequence_head.enable": True, "load_strict": False})
+
+    def test_the_template_mask_defaults_on(self):
+        # Unset means on, so an old spec is safe rather than leaking.
+        sft.check_design_consistency({
+            "data.design.enable": True,
+            "data.template.enable_prot_template": True,
+            "design_sequence_head.enable": True, "load_strict": False})
+
+    def test_templates_off_needs_no_mask(self):
+        sft.check_design_consistency({
+            "data.design.enable": True,
+            "data.template.enable_prot_template": False,
+            "data.design.template_mask": False,
+            "design_sequence_head.enable": True, "load_strict": False})
 
     def test_masking_without_dropout_warns_but_runs(self, caplog):
         # A quality knob, not a correctness one: 0.0 is legitimate for an

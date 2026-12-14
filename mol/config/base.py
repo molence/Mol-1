@@ -374,7 +374,7 @@ loss_configs = {
         "diffusion_lddt_loss_dense": True,  # only set true in initial training for training speed
         # Keep the codebook's parked slots out of smooth-lDDT, pLDDT and
         # the resolved head. Changes the signal -- see mol.design.fake_atoms.
-        "exclude_fake_atoms": False,
+        "exclude_fake_atoms": True,
         "resolution": {"min": 0.1, "max": 4.0},
         "weight": {
             "alpha_confidence": 1e-4,

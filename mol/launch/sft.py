@@ -268,28 +268,30 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
                 "data.msa.column_dropout=0.05 so folding samples carry "
                 "masked columns too.")
 
-    # Templates leak the other half of the answer, and nothing masks them.
+    # Templates leak the other half of the answer.
     #
-    # `mol.design.msa_mask` closes the SEQUENCE leak. A template closes
-    # nothing: it hands the model a homolog's BACKBONE over the designed
-    # span, which is exactly what `design_rmsd` asks it to invent. The
-    # four-arm eval put templates at +0.263 lDDT on plain folding (477 vs
-    # 478), so they are worth having -- on the folding share.
+    # `mol.design.msa_mask` closes the SEQUENCE leak;
+    # `mol.design.template_mask` closes the STRUCTURE one. Without the
+    # second, a template hands the model a homolog's BACKBONE over the
+    # designed span -- exactly what `design_rmsd` asks it to invent, and
+    # it would make the geometry numbers look better than the model is.
     #
-    # A warning and not a refusal, because the right answer depends on what
-    # the run is for and there is no flag yet that says "templates on
-    # folding samples only". `data.template.template_dropout_rate` is the
-    # blunt instrument available today.
+    # Keyed on the MASK, not on the template: templates are worth +0.263
+    # lDDT on plain folding (477 vs 478), so they are wanted. Turning the
+    # mask off while designing is the mistake worth refusing. The flag
+    # defaults True, so an unset key is safe.
     if on("data.design.enable") and on("data.template.enable_prot_template"):
-        logger.warning(
-            "data.design.enable and data.template.enable_prot_template are "
-            "both on. Nothing masks a template at designed positions, so the "
-            "model is shown a homolog's backbone over the span it is being "
-            "asked to design -- the structural twin of the MSA profile leak, "
-            "and design_rmsd will look better than the model is. Raise "
-            "data.template.template_dropout_rate, or set "
-            "data.template.enable_prot_template=false, until template "
-            "masking exists.")
+        if str(flags.get("data.design.template_mask", "true")
+               ).lower() in ("false", "0", "no"):
+            raise LaunchConfigError(
+                "data.design.enable and data.template.enable_prot_template "
+                "are both on with data.design.template_mask=false. A "
+                "template is a solved structure of a relative, so across "
+                "the designed span it is a photograph of the backbone the "
+                "model is being asked to invent -- design_rmsd would look "
+                "better than the model is. Leave data.design.template_mask "
+                "on, or set data.template.enable_prot_template=false."
+            )
 
     keywords = flags.get("ema_mutable_param_keywords") or []
     decay = float(flags.get("ema_decay", -1.0))

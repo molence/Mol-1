@@ -2537,17 +2537,15 @@ killed 462 on 2026-12-12 (`OSError: [Errno 28]` from the permutation error
 dump, the first write to fail). Either keep the last N checkpoints, or
 raise the interval and accept a longer replay after a preemption.
 
-**D4 — templates leak the designed backbone, and nothing masks them.**
-Filed 2026-12-13, when MSAs were turned on. `mol/design/msa_mask.py` closes
-the SEQUENCE leak; a template closes nothing. It hands the model a
-homolog's *backbone* over the designed span, which is precisely what
-`rmsd_designed` asks it to invent — the structural twin of the profile
-leak, and it will make the geometry numbers look better than the model is.
-`check_design_consistency` warns rather than refuses, because the right
-answer is "templates on the folding share, off on designing samples" and
-there is no flag for that yet; `data.template.template_dropout_rate` is the
-blunt instrument available today. Deferred, not forgotten: the MSA half was
-the one blocking a run.
+**D4 — templates leak the designed backbone. FIXED 2026-12-13,
+`mol/design/template_mask.py`, on by default.** Filed and closed the same
+day. `msa_mask` closed the SEQUENCE leak; a template closed nothing — it
+handed the model a homolog's *backbone* over the designed span, precisely
+what `rmsd_designed` asks it to invent. See *Templates, masked* under
+Stage 1c for what was masked and the three places copying `msa_mask`
+would have been wrong. `check_design_consistency` now REFUSES
+`data.design.template_mask=false` with templates and design both on,
+rather than warning.
 
 **Task 13 — Measure it with the Stage 0 harness.** Generate designs with the
 tuned model, label them with `epitope_agreement`, and re-run
@@ -2664,6 +2662,59 @@ at `N_sample=5` / `N_cycle=20` on 384. The expensive settings bought
 **0.0026** — essentially nothing on median lDDT — for ~4x the runtime.
 Budget eval at the cheap settings unless the metric being read actually
 needs the best-of-N ranking.
+
+### Templates, masked (2026-12-13)
+
+`mol/design/template_mask.py`, the structural half of the same fix. Five
+features reach `TemplateEmbedder` and every one of them carried the
+answer across the designed span:
+
+| feature | shape | what it gave away |
+|---|---|---|
+| `template_distogram` | `[T,N,N,39]` | binned pairwise distances — **the backbone** |
+| `template_unit_vector` | `[T,N,N,3]` | the direction of the same, in the residue's frame |
+| `template_pseudo_beta_mask` | `[T,N,N]` | which pairs are real |
+| `template_backbone_frame_mask` | `[T,N,N]` | which pairs have frames |
+| `template_aatype` | `[T,N]` | residue identity, one-hot'd to `template_restype_i/j` |
+
+`template_atom_mask` and `template_atom_positions` are masked too. Neither
+is read by the embedder, but leaving the coordinates in the feature dict
+would leave one undisturbed copy of the answer lying around.
+
+**Measured on a real protenix crop, 4 templates, 256 tokens, 25 designed,
+masking applied IN PLACE so before and after share one crop:**
+
+```
+designed-col distogram mass    4200.0 -> 0.0
+context-pair mass (unchanged) 20592.0 -> 20592.0
+aatype at designed         real residues -> all gap
+```
+
+**Three places where copying `msa_mask` would have been wrong.**
+
+1. **Gap, not unknown.** `template_aatype` goes to **31** (`-`), not the
+   MSA's 20 (`X`). `Templates.empty_template_features` — docstring
+   "Creates fully masked out template features" — writes gap. `X` asserts
+   "the template covers this position but the residue is unknown"; gap
+   asserts "the template has nothing here", which is what masking means.
+2. **Zeroing is CORRECT here, and was wrong for `profile`.** The
+   featurizer already builds this exact representation for an uncovered
+   position: `pb_mask_2d = pb_mask[:,None] * pb_mask[None,:]` then
+   `dgram * pb_mask_2d[...,None]` (`template_featurizer.py:627-638`). A
+   masked column is byte-identical to a residue no template covered,
+   which the trunk saw constantly in pretraining. **So this needs no
+   dropout counterpart**, where the MSA did: there is no distribution
+   shift to put back in distribution.
+3. **Both token axes.** `(designed_i, context_j)` leaks exactly as much
+   as its transpose, so masking rows alone would halve the leak and look
+   like closing it. A test pins that specific failure.
+
+**Not measured: what the template mask costs.** The MSA mask was priced
+with the dropout sweep (−0.0059 lDDT at 15% of columns). The template
+equivalent has no such number, and the argument above says it should cost
+near zero because the masked state is already in distribution — but that
+is an argument, not a measurement. Worth an arm if a design run's geometry
+numbers look off.
 
 ### Success criteria
 

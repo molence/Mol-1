@@ -490,7 +490,7 @@ class MolTrainer(object):
             dist.destroy_process_group()
 
     def log_msa_mask_stats(self, batch: dict) -> None:
-        """How many MSA columns the mask actually hid, per sample.
+        """How many MSA and template columns the masks actually hid.
 
         Read off the BATCH and not off the config. `mol.design.msa_mask`
         can end up doing nothing for several reasons that look identical
@@ -504,7 +504,8 @@ class MolTrainer(object):
         is failing instead of one that was never asked for.
         """
         feats = batch.get("input_feature_dict") or {}
-        for key in ("msa_masked_designed", "msa_masked_random"):
+        for key in ("msa_masked_designed", "msa_masked_random",
+                    "template_masked_designed"):
             value = feats.get(key)
             if value is not None:
                 self.train_metric_wrapper.add(
@@ -878,7 +879,8 @@ class MolTrainer(object):
                 #
                 # `mol.py` strips the msa features during forward but not
                 # these counters -- they are not in its delete list.
-                for stat in ("msa_masked_designed", "msa_masked_random"):
+                for stat in ("msa_masked_designed", "msa_masked_random",
+                             "template_masked_designed"):
                     hidden = batch.get("input_feature_dict", {}).get(stat)
                     if hidden is not None:
                         simple_metrics[stat] = float(hidden.reshape(-1)[0])
