@@ -191,7 +191,8 @@ class TestAtomInputEmaGuard(unittest.TestCase):
     """
 
     BASE = {
-        "data": {"design": {"enable": True, "identity": "codebook"}},
+        "data": {"design": {"enable": True, "identity": "codebook",
+                            "task_mode": {"abselector": {"enable": True}}}},
         "design_sequence_head": {"enable": False},
         "design_mask_channel": {"enable": True},
         "loss": {"weight": {"design_sequence": 0.0}},

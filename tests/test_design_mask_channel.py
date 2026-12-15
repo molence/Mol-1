@@ -94,7 +94,7 @@ class TestPreflight:
                 "design_mask_channel": {"enable": False},
                 "lora": {"enable": False},
                 "loss": {"weight": {"design_sequence": 0.0}},
-                "data": {"design": {"enable": True}},
+                "data": {"design": {"enable": True, "task_mode": {"abselector": {"enable": True}}}},
                 "load_strict": False, "ema_decay": -1.0,
                 "ema_mutable_param_keywords": [], "train_confidence_only": False}
         for k, v in kw.items():

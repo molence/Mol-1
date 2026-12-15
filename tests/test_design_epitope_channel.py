@@ -419,7 +419,8 @@ class TestPreflight(unittest.TestCase):
             "ema_decay": -1.0,
             "ema_mutable_param_keywords": [],
             "train_confidence_only": False,
-            "data": {"design": dict({"enable": True}, **DEFAULT_BINDING_PROBS)},
+            "data": {"design": dict({"enable": True, "task_mode": {"abselector": {"enable": True}}},
+                                    **DEFAULT_BINDING_PROBS)},
         }
         cfg.update(over)
         return cfg
@@ -445,7 +446,8 @@ class TestPreflight(unittest.TestCase):
         bad = dict(DEFAULT_BINDING_PROBS, specify_none=0.9)
         with self.assertRaises(DesignConfigError):
             check_config(self._config(
-                data={"design": dict({"enable": True}, **bad)}))
+                data={"design": dict({"enable": True, "task_mode": {"abselector": {"enable": True}}},
+                                     **bad)}))
 
     def test_the_shipped_defaults_pass(self):
         """The config this ships with must survive its own preflight."""

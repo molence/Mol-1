@@ -46,8 +46,8 @@ designs CDR loops and nothing else. A ``full_fold`` sample erases nothing.
 (`BaseSingleDataset.design_schedule`), because both of those name a CDR
 window and the generate path has none: every sample is a ``full_fold``
 sample, and each designs a random contiguous span on one protein chain with
-probability ``full_fold_design_rate``, sized in ``[full_fold_span_min,
-full_fold_span_max]``. The span is erased by exactly the code path a CDR
+probability ``task_mode.generate.design_rate``, sized in
+``[task_mode.generate.span_min, .span_max]``. The span is erased by exactly the code path a CDR
 window is, so the codebook, the reference-conformer replacement and the
 crop masks all behave identically -- there is no second blanking route to
 keep in step.
@@ -58,13 +58,12 @@ turned nothing on at all while reading as though it had: the span path is
 reached only from ``full_fold``, and that mode was never drawn. Three
 knobs ignored loudly beat one combination that quietly does nothing.
 
-So ``full_fold_design_rate`` -- not ``full_fold`` -- is what splits design
-from plain folding under ``generate``.
+So ``task_mode.generate.design_rate`` -- not ``full_fold`` -- is what
+splits design from plain folding under ``generate``.
 
 Two deliberate choices. The span is **contiguous**, not scattered, because a
 scattered mask is a different task (side-chain packing) and because an
-inserted CDR loop is contiguous. And ``full_fold_design_rate`` is **below
-1.0**, because at 1.0 no sample is plain folding any more and the
+inserted CDR loop is contiguous. And ``design_rate`` is **below 1.0**, because at 1.0 no sample is plain folding any more and the
 prior-erosion guard is gone. Under ``generate`` that rate is the only thing
 providing it, which is why it is a probability and not a mode share.
 Marking a span without erasing it is NOT an option here: ``restype_clone``
@@ -106,6 +105,7 @@ from biotite.structure import get_residue_starts
 from mol.data.constants import STD_RESIDUES
 from mol.data.tokenizer import Token, TokenArray
 from mol.design import codebook
+from mol.design.config import DesignConfig
 from mol.design.cdr import (CONTEXT_CUTOFF, GROUP_ANNOTATION, INSTANCES_KEY,
                             as_int, context_chains_for, fv_ranges_for)
 
@@ -375,6 +375,11 @@ def blank_sample(
     full_fold_design_rate: float = 0.3,
     full_fold_span_min: int = 5,
     full_fold_span_max: int = 30,
+    # A shape spec is a bare weight OR a dict of that shape's own knobs
+    # (`mol.design.shapes.spec_of`), so these stay untyped and untouched.
+    # The whole `task_mode.generate.shape` block, forwarded untouched --
+    # each shape owns its knobs and this function has no opinion on them.
+    shape_specs: Any = None,
     interface_bias: float = 0.0,
 ) -> BlankResult:
     """Pick a task, erase the chosen CDR loops, and report what was erased.
@@ -421,11 +426,21 @@ def blank_sample(
     # One object answers every "what does this mode do" question below --
     # see `mol.design.task`. Built from this call's own arguments so the
     # public signature is unchanged.
-    task = task_for({"task_mode": task_mode,
-                     "full_fold_design_rate": full_fold_design_rate,
-                     "full_fold_span_min": full_fold_span_min,
-                     "full_fold_span_max": full_fold_span_max,
-                     "interface_bias": interface_bias})
+    # This call's OWN arguments, expressed in the nested shape the config
+    # file uses, so `task_for` has exactly one input format to understand.
+    task = task_for(DesignConfig({
+        "enable": True,
+        "task_mode": {
+            task_mode: {
+                "enable": True,
+                "design_rate": full_fold_design_rate,
+                "span_min": full_fold_span_min,
+                "span_max": full_fold_span_max,
+                "interface_bias": interface_bias,
+                **({"shape": shape_specs} if shape_specs else {}),
+            },
+        },
+    }, validate=False))
 
     atom_array = bioassembly["atom_array"]
     token_array = bioassembly["token_array"]
@@ -880,35 +895,36 @@ def blank_for_sample(
 
     from dfutils.sampling import derive
 
+    # ONE resolver, so this function does not re-derive which mode is
+    # active for every knob it forwards.
+    design = (design_configs if isinstance(design_configs, DesignConfig)
+              else DesignConfig(design_configs, validate=False))
     return blank_sample(
         bioassembly,
         _np.random.default_rng(derive(seed, epoch, name, idx)),
         schedule,
-        loop_design_rate=float(design_configs["loop_design_rate"]),
-        mask_full_prob=float(design_configs["mask_full_prob"]),
-        mask_ratio_min=float(design_configs["mask_ratio_min"]),
-        identity=str(design_configs.get("identity", "sequence") or "sequence"),
-        task_mode=str(design_configs.get("task_mode", "abselector")
-                      or "abselector"),
-        full_fold_design_rate=float(
-            design_configs.get("full_fold_design_rate", 0.3)),
-        full_fold_span_min=int(design_configs.get("full_fold_span_min", 5)),
-        full_fold_span_max=int(design_configs.get("full_fold_span_max", 30)),
-        interface_bias=float(design_configs.get("interface_bias", 0.0)),
+        loop_design_rate=float(design.of("abselector", "loop_design_rate", 0.5)),
+        mask_full_prob=float(design.shared("mask_full_prob", 0.5)),
+        mask_ratio_min=float(design.shared("mask_ratio_min", 0.15)),
+        identity=str(design.shared("identity", "sequence") or "sequence"),
+        task_mode=design.mode,
+        full_fold_design_rate=float(design.of("generate", "design_rate", 0.3)),
+        full_fold_span_min=int(design.of("generate", "span_min", 5)),
+        full_fold_span_max=int(design.of("generate", "span_max", 30)),
+        shape_specs=design.of("generate", "shape", None),
+        interface_bias=float(design.of("generate", "interface_bias", 0.0)),
         codebook_reference=str(
-            design_configs.get("codebook_reference", "zero") or "zero"),
-        crop_to_fv=bool(design_configs.get("crop_to_fv", False)),
-        context_cutoff=float(design_configs.get("context_cutoff",
-                                                CONTEXT_CUTOFF)),
-        specify_binding_sites=bool(design_configs.get("specify_binding_sites",
-                                                      True)),
-        binding_probs={name: float(design_configs[name])
+            design.shared("codebook_reference", "zero") or "zero"),
+        crop_to_fv=bool(design.of("abselector", "crop_to_fv", False)),
+        context_cutoff=float(design.shared("context_cutoff", CONTEXT_CUTOFF)),
+        specify_binding_sites=bool(
+            design.shared("specify_binding_sites", False)),
+        binding_probs={name: float(design.shared(name, 0.0))
                        for name in ("specify_binding", "specify_not_binding",
                                     "specify_binding_not_binding",
-                                    "specify_none")
-                       if name in design_configs} or None,
-        binding_atom_cutoff=float(design_configs.get("binding_atom_cutoff", 5.0)),
-        binding_noise_std=float(design_configs.get("binding_noise_std", 1.0)),
+                                    "specify_none")},
+        binding_atom_cutoff=float(design.shared("binding_atom_cutoff", 5.0)),
+        binding_noise_std=float(design.shared("binding_noise_std", 1.0)),
         fv_spans=fv_spans,
         sequences=bioassembly.get("sequences"),
         prefer_chains=(sample_indice.get("chain_1_id"),

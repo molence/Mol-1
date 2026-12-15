@@ -965,6 +965,8 @@ class TestGenerateMode(unittest.TestCase):
             for seed in range(20):
                 r = blank_sample(long_chain(), rng(seed), ONLY_FOLD,
                                  task_mode="generate",
+                         shape_specs={"single": 1.0, "multi": 0.0,
+                                      "chain": 0.0, "scaffold": 0.0},
                                  full_fold_design_rate=1.0,
                                  full_fold_span_min=lo, full_fold_span_max=hi)
                 if r.blanked_of_window:
@@ -989,9 +991,16 @@ class TestGenerateMode(unittest.TestCase):
         system = make_system(
             [("B", i, "SER", 0) for i in range(1, 31)]
             + [("C", i, "SER", 0) for i in range(1, 31)], [])
+        # `single` pinned, because this is `single`'s invariant and not
+        # the task's: `multi` draws its regions one at a time and each
+        # picks its own chain, so a two-chain multi is correct. Left to
+        # the default mix this passed only while the shipped weights
+        # happened to send seed 3 to a single-chain shape.
         r = blank_sample(system, rng(3), ONLY_FOLD, task_mode="generate",
                          full_fold_design_rate=1.0, mask_full_prob=1.0,
-                         full_fold_span_min=5, full_fold_span_max=10)
+                         full_fold_span_min=5, full_fold_span_max=10,
+                         shape_specs={"single": 1, "multi": 0, "chain": 0,
+                                      "scaffold": 0})
         array = system["atom_array"]
         designed = np.asarray(array.res_name).astype(str) == BLANK_RESNAME
         self.assertTrue(designed.any())
@@ -1210,7 +1219,13 @@ def _span_seq_ids(result, d):
 # blanker erases only part of the region half the time, and a test asking
 # where the span went would be reading the partial-masking draw instead.
 GEN = dict(task_mode="generate", full_fold_design_rate=1.0,
-           full_fold_span_min=3, full_fold_span_max=6, mask_full_prob=1.0)
+           full_fold_span_min=3, full_fold_span_max=6, mask_full_prob=1.0,
+           # These tests are about WHERE a single span lands, so the
+           # shape is pinned. With the default 30/30/40 mix most samples
+           # would be a whole chain or several spans and the interface
+           # bias would have nothing single-span to bias.
+           shape_specs={"single": 1.0, "multi": 0.0, "chain": 0.0,
+                        "scaffold": 0.0})
 
 
 class TestTheInterfaceBias(unittest.TestCase):

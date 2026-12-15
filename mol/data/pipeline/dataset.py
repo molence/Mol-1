@@ -37,6 +37,8 @@ from mol.data.constants import EvaluationChainInterface
 from mol.data.core.featurizer import Featurizer
 from mol.data.msa.msa_featurizer import MSAFeaturizer
 from dfutils.sampling import derive
+
+from mol.design.config import DesignConfig
 from mol.data.pipeline.data_pipeline import DataPipeline
 from mol.data.template.template_featurizer import TemplateFeaturizer
 from mol.data.tokenizer import TokenArray
@@ -403,7 +405,7 @@ class BaseSingleDataset(Dataset):
         Empty when no path is configured, which disables the trim.
         """
         if self._fv_spans is None:
-            path = (self.design_configs or {}).get("fv_spans_path") or ""
+            path = self._design.of("abselector", "fv_spans_path", "") or ""
             if not path:
                 self._fv_spans = {}
             else:
@@ -429,7 +431,10 @@ class BaseSingleDataset(Dataset):
         cfg = self.design_configs
         if cfg is None or not cfg.get("enable", False):
             return None
-        return task_for(cfg)
+        # `self._design`, not the raw dict: one resolver per dataset, and
+        # no re-validation on a path a worker reads per sample. Whether the
+        # config resolves at all was settled at submit by `check_config`.
+        return task_for(self._design)
 
     @property
     def design_schedule(self):
@@ -459,10 +464,13 @@ class BaseSingleDataset(Dataset):
             modes = ("full_fold", "loop_fold", "loop_design")
             weights = self.design_task.schedule_shares()
             if weights is None:
-                weights = {m: float(cfg[m]) for m in modes}
+                weights = {m: float(self._design.of("abselector", m, 0.0))
+                           for m in modes}
             else:
-                ignored = {m: float(cfg[m]) for m in modes
-                           if float(cfg.get(m, 0.0)) and not weights.get(m)}
+                ignored = {m: float(self._design.of("abselector", m, 0.0))
+                           for m in modes
+                           if float(self._design.of("abselector", m, 0.0))
+                           and not weights.get(m)}
                 if ignored:
                     logger.warning(
                         "[%s] task_mode=%r pins %s; ignoring %s. Those name "
@@ -486,7 +494,22 @@ class BaseSingleDataset(Dataset):
         cfg = self.design_configs
         if cfg is None or not cfg.get("enable", False):
             return False
-        return bool(cfg.get("msa_mask", True))
+        return bool(self._design.shared("msa_mask", True))
+
+    @property
+    def _design(self) -> DesignConfig:
+        """Resolved view of `data.design`: which mode is on, and its knobs.
+
+        A cached property rather than an `__init__` attribute so every
+        construction path has it -- including `__new__`, which probes use
+        to read one property without building a whole dataset.
+        """
+        cached = getattr(self, "_design_cache", None)
+        if cached is None:
+            cached = DesignConfig(getattr(self, "design_configs", None),
+                                  validate=False)
+            self._design_cache = cached
+        return cached
 
     @property
     def template_mask_designed(self) -> bool:
@@ -500,7 +523,7 @@ class BaseSingleDataset(Dataset):
         cfg = self.design_configs
         if cfg is None or not cfg.get("enable", False):
             return False
-        return bool(cfg.get("template_mask", True))
+        return bool(self._design.shared("template_mask", True))
 
     @property
     def msa_column_dropout(self) -> float:
@@ -524,7 +547,7 @@ class BaseSingleDataset(Dataset):
         cfg = self.design_configs
         if cfg is None or not cfg.get("enable", False):
             return False
-        return bool(cfg.get("crop_spatial_only", True))
+        return bool(self._design.shared("crop_spatial_only", True))
 
     @property
     def cropper_cls(self) -> type:
@@ -539,8 +562,9 @@ class BaseSingleDataset(Dataset):
         cfg = self.design_configs
         if cfg is None or not cfg.get("enable", False):
             return CropData
-        return cropper_for(
-            str(cfg.get("task_mode", "abselector") or "abselector"))
+        # `enable` is tested above, so `mode` is the one enabled mode --
+        # never None, and never a guessed default.
+        return cropper_for(str(self._design.mode))
 
     @property
     def design_crop_mode(self) -> str:
@@ -553,7 +577,7 @@ class BaseSingleDataset(Dataset):
         task = self.design_task
         if task is None:
             return "none"
-        wanted = str((self.design_configs or {}).get("crop_mode", "paratope")
+        wanted = str(self._design.shared("crop_mode", "paratope")
                      or "paratope")
         mode = task.crop_mode(wanted)
         if mode != wanted and not self._crop_mode_announced:
@@ -1212,7 +1236,7 @@ class BaseSingleDataset(Dataset):
         # DIAGNOSTIC, off by default. Blanks the identity of tokens around
         # the designed span without touching `design_mask`, so the same
         # residues are still scored -- see mol/design/context_ablation.py.
-        radius = int((self.design_configs or {}).get("context_ablation_radius", 0) or 0)
+        radius = int(self._design.shared("context_ablation_radius", 0) or 0)
         if radius > 0 and (self.design_configs or {}).get("enable", False):
             from mol.design import context_ablation
 

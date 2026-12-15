@@ -24,11 +24,30 @@ if str(REPO) not in sys.path:
 
 from mol.design.audit import DesignAudit, observe_sample  # noqa: E402
 
+def _with(cfg, abselector=None, generate=None, **shared):
+    """CONFIG with some knobs overridden, in the block that owns them."""
+    import copy
+    out = copy.deepcopy(cfg)
+    out.update(shared)
+    for mode, over in (("abselector", abselector), ("generate", generate)):
+        if over:
+            out["task_mode"][mode] = {**out["task_mode"].get(mode, {}), **over}
+    return out
+
+
 CONFIG = {
     "enable": True,
-    "full_fold": 0.2, "loop_fold": 0.2, "loop_design": 0.6,
-    "loop_design_rate": 0.5, "mask_full_prob": 0.5, "mask_ratio_min": 0.15,
-    "crop_to_fv": True, "context_cutoff": 8.0, "fv_spans_path": "",
+    "task_mode": {
+        "abselector": {
+            "enable": True,
+            "full_fold": 0.2, "loop_fold": 0.2, "loop_design": 0.6,
+            "loop_design_rate": 0.5,
+            "crop_to_fv": True, "fv_spans_path": "",
+        },
+        "generate": {"enable": False},
+    },
+    "mask_full_prob": 0.5, "mask_ratio_min": 0.15,
+    "context_cutoff": 8.0,
     "crop_mode": "paratope", "crop_spatial_only": True,
     "specify_binding_sites": True,
     "specify_binding": 0.15, "specify_not_binding": 0.075,
@@ -40,7 +59,7 @@ CONFIG = {
 def obs(mode="loop_design", *, blanked=10, window=10, window_size=3,
         trimmed=100, task="specify_none", contacts=0, n_binding=0,
         n_not_binding=0, design_post=None, binding_post=0,
-        banked=228, crop_tokens=384, context=-1):
+        banked=228, crop_tokens=384, context=-1, shape=""):
     """One observation, with everything conforming unless overridden.
 
     `banked` defaults to a set that FITS the crop, so the blanked-token
@@ -48,6 +67,7 @@ def obs(mode="loop_design", *, blanked=10, window=10, window_size=3,
     the case where the crop never made the promise.
     """
     return {
+        "shape": shape,
         "banked_paratope": banked,
         "banked_epitope": banked,
         "crop_tokens": crop_tokens,
@@ -75,8 +95,28 @@ def obs(mode="loop_design", *, blanked=10, window=10, window_size=3,
     }
 
 
+#: Knobs that belong to a mode block, so a loose kwarg lands where the
+#: code reads it instead of sitting unused at the top level.
+_OWNED = {"crop_to_fv": "abselector", "fv_spans_path": "abselector",
+          "full_fold": "abselector", "loop_fold": "abselector",
+          "loop_design": "abselector", "loop_design_rate": "abselector",
+          "design_rate": "generate", "interface_bias": "generate"}
+
+
 def audit_of(samples, **cfg):
-    a = DesignAudit({**CONFIG, **cfg})
+    # A caller passing a whole config (GEN) replaces CONFIG outright;
+    # loose keys override on top of CONFIG, in the block that owns them.
+    base = cfg.pop("task_mode", None)
+    owned = {k: cfg.pop(k) for k in list(cfg) if k in _OWNED}
+    merged = {**CONFIG, **cfg}
+    if base is not None:
+        merged["task_mode"] = base
+    if owned:
+        modes = {m: dict(b) for m, b in merged["task_mode"].items()}
+        for key, value in owned.items():
+            modes.setdefault(_OWNED[key], {})[key] = value
+        merged["task_mode"] = modes
+    a = DesignAudit(merged)
     for sample in samples:
         a.observe(sample)
     return a
@@ -205,7 +245,7 @@ class TestInvariants(unittest.TestCase):
         self.assertIn("mask_ratio_min", long.violations)
 
     def test_the_first_example_is_kept_not_the_last(self):
-        a = DesignAudit({**CONFIG, "crop_to_fv": False})
+        a = DesignAudit(_with(CONFIG, abselector={"crop_to_fv": False}))
         a.observe(obs(trimmed=11))
         a.observe(obs(trimmed=22))
         count, first = a.violations["crop_to_fv"]
@@ -513,7 +553,7 @@ class TestEndToEnd(unittest.TestCase):
         changes again. Measured: the trim removes ~154 residues a sample,
         and the banked set then fits at every size down to 256.
         """
-        off = {"data.design.crop_to_fv": "false"}
+        off = {"data.design.task_mode.abselector.crop_to_fv": "false"}
         self.assertIn("banked_set_exceeds_the_crop",
                       self._audit(crop_size=384, **off).violations)
         self.assertNotIn("banked_set_exceeds_the_crop",
@@ -529,7 +569,7 @@ class TestEndToEnd(unittest.TestCase):
         features, not taken on trust. It was 61% broken before Task 4b."""
         if not Path(self.FV_SPANS).is_file():
             self.skipTest(f"no numbering table at {self.FV_SPANS}")
-        found = self._audit(**{"data.design.fv_spans_path": self.FV_SPANS}).violations
+        found = self._audit(**{"data.design.task_mode.abselector.fv_spans_path": self.FV_SPANS}).violations
         self.assertEqual(found, {})
 
     def test_the_shipped_spec_names_a_real_spans_table(self):
@@ -540,7 +580,7 @@ class TestEndToEnd(unittest.TestCase):
         being inert -- now loudly, since `check_config` refuses it."""
         import yaml
         spec = yaml.safe_load((REPO / "config" / "train" / "generator.yaml").read_text())
-        path = Path(spec["flags"]["data.design.fv_spans_path"])
+        path = Path(spec["flags"]["data.design.task_mode.abselector.fv_spans_path"])
         if not path.is_file():
             self.skipTest(f"no numbering table at {path}")
         self.assertNotIn("crop_to_fv_is_inert",
@@ -553,7 +593,7 @@ class TestEndToEnd(unittest.TestCase):
                      "4_numbering/domains.parquet")
         if not table.is_file():
             self.skipTest(f"no numbering table at {table}")
-        audit = self._audit(**{"data.design.fv_spans_path": str(table)})
+        audit = self._audit(**{"data.design.task_mode.abselector.fv_spans_path": str(table)})
         self.assertNotIn("crop_to_fv_is_inert", audit.aggregate_violations())
         self.assertGreater(audit.tally.mean("trimmed_residues"), 0)
 
@@ -662,9 +702,24 @@ class TestTheModeVerdictMatchesThePromise:
     def _audit(cfg: dict, samples):
         from mol.design.audit import DesignAudit
 
-        base = {"full_fold": 0.2, "loop_fold": 0.2, "loop_design": 0.6,
-                "task_mode": "abselector", "mask_full_prob": 0.5}
+        base = {"enable": True, "mask_full_prob": 0.5,
+                "task_mode": {
+                    "abselector": {"enable": True, "full_fold": 0.2,
+                                   "loop_fold": 0.2, "loop_design": 0.6},
+                    "generate": {"enable": False},
+                }}
+        # MERGE the mode blocks; a plain update() would replace the whole
+        # `task_mode` dict and silently drop the mode the test is not
+        # talking about, taking its knobs with it.
+        modes = cfg.pop("task_mode", None) if isinstance(cfg, dict) else None
         base.update(cfg)
+        for name, over in (modes or {}).items():
+            base["task_mode"][name] = {**base["task_mode"].get(name, {}), **over}
+        if modes:
+            # A test naming one mode means that mode and no other.
+            for name in base["task_mode"]:
+                if name not in modes:
+                    base["task_mode"][name]["enable"] = False
         audit = DesignAudit(base)
         for mode, has_instance in samples:
             # Default-filled: `observe` reads a dozen keys and this test is
@@ -681,7 +736,7 @@ class TestTheModeVerdictMatchesThePromise:
 
     def test_generate_is_judged_against_the_pin_not_the_config(self):
         # Configured 0.2/0.2/0.6, pinned to 1/0/0. All full_fold is CORRECT.
-        rows = self._audit({"task_mode": "generate"},
+        rows = self._audit({"enable": True, "task_mode": {"generate": {"enable": True}}},
                            [("full_fold", False)] * 80)
         assert rows["mode.full_fold"].expected == 1.0
         assert rows["mode.loop_fold"].expected == 0.0
@@ -690,7 +745,7 @@ class TestTheModeVerdictMatchesThePromise:
     def test_generate_that_somehow_drew_a_loop_mode_is_still_flagged(self):
         # The pin is a promise, so breaking it must still be visible --
         # `expected=None` would have hidden a genuinely broken schedule.
-        rows = self._audit({"task_mode": "generate"},
+        rows = self._audit({"enable": True, "task_mode": {"generate": {"enable": True}}},
                            [("full_fold", False)] * 40 +
                            [("loop_design", True)] * 40)
         assert not rows["mode.loop_design"].conforms
@@ -721,9 +776,10 @@ class TestGenerateModeCropSurvival(unittest.TestCase):
     the designed chain. These are the checks that would have said so.
     """
 
-    GEN = {**CONFIG, "task_mode": "generate",
-           "full_fold": 1.0, "loop_fold": 0.0, "loop_design": 0.0,
-           "full_fold_design_rate": 0.8}
+    GEN = _with(CONFIG,
+                abselector={"enable": False, "full_fold": 1.0,
+                            "loop_fold": 0.0, "loop_design": 0.0},
+                generate={"enable": True, "design_rate": 0.8})
 
     # -- the stranding alarm ----------------------------------------------
     def test_a_stranded_span_is_a_violation(self):
@@ -816,7 +872,7 @@ class TestGenerateModeCropSurvival(unittest.TestCase):
                           **self.GEN)
         found = silent.aggregate_violations()
         self.assertIn("nothing_is_ever_designed", found)
-        self.assertIn("full_fold_design_rate", found["nothing_is_ever_designed"])
+        self.assertIn("design_rate", found["nothing_is_ever_designed"])
 
     # -- the rate that actually splits design from folding ----------------
     def test_full_fold_design_rate_is_judged_under_generate(self):
@@ -1087,6 +1143,54 @@ class TestTheBiotiteProbe(unittest.TestCase):
         self.assertIs(a, b)
 
 
+class TestWholeChainDesignIsNotCalledStranded(unittest.TestCase):
+    """`chain` has no own-chain context BY CONSTRUCTION.
+
+    Designing an entire chain leaves nothing of that chain undesigned, so
+    `own_chain_context` is 0 for a reason that has nothing to do with the
+    crop -- and the shape is only drawn where a PARTNER exists to supply
+    the context. Firing the xid 439 alarm there accused 12 of 51 samples
+    on a healthy xid 510 step, which is the one thing an invariant may
+    not do.
+
+    A count of context tokens cannot tell the two cases apart, which is
+    why the observation carries the shape name.
+    """
+
+    def _violations(self, samples):
+        a = audit_of(samples, task_mode={"generate": {"enable": True}})
+        return {name: count for name, (count, _msg) in a.violations.items()}
+
+    def test_a_whole_chain_design_is_not_flagged(self):
+        got = self._violations(
+            [obs("full_fold", blanked=120, window=120, trimmed=0, task="",
+                 context=0, shape="chain")] * 5)
+        self.assertNotIn("design_region_is_stranded", got)
+
+    def test_a_truly_stranded_span_still_is(self):
+        """The alarm the exclusion must not swallow."""
+        got = self._violations(
+            [obs("full_fold", blanked=20, window=20, trimmed=0, task="",
+                 context=3, shape="single")] * 5)
+        self.assertEqual(got.get("design_region_is_stranded"), 5)
+
+    def test_a_span_with_zero_context_is_still_flagged(self):
+        """Zero context is only innocent for `chain` -- a SPAN whose own
+        chain the crop evicted is exactly xid 439."""
+        got = self._violations(
+            [obs("full_fold", blanked=20, window=20, trimmed=0, task="",
+                 context=0, shape="single")] * 5)
+        self.assertEqual(got.get("design_region_is_stranded"), 5)
+
+    def test_whole_chain_stays_out_of_the_context_rate_too(self):
+        """Counted as "insufficient" it reported a healthy run at 0.745."""
+        a = audit_of([obs("full_fold", blanked=120, window=120, trimmed=0,
+                          task="", context=0, shape="chain")] * 20,
+                     task_mode={"generate": {"enable": True}})
+        rates = {r.name: r for r in a.rates()}
+        self.assertEqual(rates["context.sufficient"].n, 0)
+
+
 class TestAntibodyKnobsAreNotJudgedOnNonAntibodyData(unittest.TestCase):
     """`crop_to_fv` and the binding tasks need an antibody to do anything.
 
@@ -1101,7 +1205,9 @@ class TestAntibodyKnobsAreNotJudgedOnNonAntibodyData(unittest.TestCase):
                     has_instance=True) for _ in range(40)]
 
     def test_no_instances_means_no_verdict(self):
-        found = audit_of(self.NO_AB, task_mode="generate").aggregate_violations()
+        found = audit_of(self.NO_AB,
+                         task_mode={"generate": {"enable": True}}
+                         ).aggregate_violations()
         self.assertNotIn("crop_to_fv_is_inert", found)
         self.assertNotIn("binding_sites_never_drawn", found)
 

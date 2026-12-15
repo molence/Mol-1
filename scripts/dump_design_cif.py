@@ -86,10 +86,11 @@ def main() -> int:
 
     cfg = resolve_config(str(REPO / "config" / "train" / "generator.yaml"), [
         f"data.train_sets={args.dataset}",
-        "data.design.task_mode=generate",
-        "data.design.crop_to_fv=false",
+        "data.design.task_mode.generate.enable=true",
+        "data.design.task_mode.abselector.enable=false",
+        "data.design.task_mode.abselector.crop_to_fv=false",
         "data.design.identity=codebook",
-        f"data.design.full_fold_design_rate={args.design_rate}",
+        f"data.design.task_mode.generate.design_rate={args.design_rate}",
         f"train_crop_size={args.crop_size}",
     ])
     params = dataset_params(cfg, args.dataset, seed=args.seed)

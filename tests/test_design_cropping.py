@@ -183,6 +183,14 @@ class TestContiguousInclusion(unittest.TestCase):
 @unittest.skipUnless(can_read_prepared_data(),
                      "needs design_demo, MOL_ROOT_DIR, and an interpreter whose "
                      "biotite can read the pickles (use the mol1 venv)")
+
+def _resolved(design):
+    """The design config as the pipeline reads it."""
+    from mol.design.config import DesignConfig
+
+    return DesignConfig(design, validate=False)
+
+
 class TestEndToEnd(unittest.TestCase):
     """The guarantee on real structures, through the real dataloader."""
 
@@ -227,9 +235,10 @@ class TestEndToEnd(unittest.TestCase):
             report = blank_sample(
                 fresh, np.random.default_rng(derive(seed, 0, dataset.name, index)),
                 dataset.design_schedule,
-                loop_design_rate=float(design["loop_design_rate"]),
-                mask_full_prob=float(design["mask_full_prob"]),
-                mask_ratio_min=float(design["mask_ratio_min"]),
+                loop_design_rate=float(
+                    _resolved(design).of("abselector", "loop_design_rate", 0.5)),
+                mask_full_prob=float(_resolved(design).shared("mask_full_prob")),
+                mask_ratio_min=float(_resolved(design).shared("mask_ratio_min")),
                 prefer_chains=(row.get("chain_1_id"), row.get("chain_2_id")))
             after = int(batch["input_feature_dict"]["design_mask"].numpy().sum())
             self.assertEqual(
@@ -448,7 +457,10 @@ class TestTheRowFilterIsAntibodyOnly(unittest.TestCase):
                             arg_str="", fill_required_with_null=True)
         design = dict(cfg.data.design.to_dict())
         design["enable"] = enable
-        design["task_mode"] = task_mode
+        # One mode on, the rest off -- the config refuses ambiguity.
+        design["task_mode"] = {
+            name: {**dict(block), "enable": name == task_mode}
+            for name, block in design["task_mode"].items()}
         return BaseSingleDataset(
             mmcif_dir=str(DEMO), bioassembly_dict_dir=str(DEMO / "bioassembly"),
             indices_fpath=str(indices_fpath),
@@ -563,7 +575,8 @@ class TestGeneratePinsTheSchedule:
     The combination this replaces was silently inert: `loop_fold` and
     `loop_design` both name a CDR window, the generate path designs a
     random span instead, and the shipped antibody recipe sets
-    `full_fold=0.0` -- so `--set data.design.task_mode=generate` on top of
+    `full_fold=0.0` -- so `--set data.design.task_mode.generate.enable=true`
+    on top of
     it turned nothing on while reading as though it had.
     """
 
@@ -573,9 +586,16 @@ class TestGeneratePinsTheSchedule:
     def _schedule(tmp_path, **design):
         from mol.data.pipeline.dataset import BaseSingleDataset
 
-        cfg = {"enable": True, "full_fold": 0.2, "loop_fold": 0.2,
-               "loop_design": 0.6, "task_mode": "abselector"}
-        cfg.update(design)
+        mode = design.pop("task_mode", "abselector")
+        # The schedule shares live in the abselector block whichever mode
+        # runs: `generate` PINS them, and the pin is only observable if the
+        # values it overrides are actually present.
+        shares = {"enable": mode == "abselector",
+                  "full_fold": 0.2, "loop_fold": 0.2, "loop_design": 0.6}
+        shares.update(design)
+        cfg = {"enable": True,
+               "task_mode": {"abselector": shares,
+                             "generate": {"enable": mode == "generate"}}}
         ds = BaseSingleDataset.__new__(BaseSingleDataset)
         ds.design_configs = cfg
         ds._design_schedule = None
@@ -612,16 +632,26 @@ class TestGeneratePinsTheSchedule:
                            ("loop_design", 0.6)):
             assert abs(got[mode] - want) < 0.05, (mode, got)
 
-    def test_an_absent_task_mode_is_abselector(self, tmp_path):
-        cfg = {"enable": True, "full_fold": 0.2, "loop_fold": 0.2,
-               "loop_design": 0.6}
-        from mol.data.pipeline.dataset import BaseSingleDataset
+    def test_an_absent_task_mode_is_refused_rather_than_defaulted(self):
+        """Design on with no mode named does not quietly become abselector.
 
-        ds = BaseSingleDataset.__new__(BaseSingleDataset)
-        ds.design_configs = cfg
-        ds._design_schedule = None
-        ds.name = "probe"
-        assert abs(self._weights(ds.design_schedule)["loop_design"] - 0.6) < 0.05
+        It used to: `DesignConfig.mode` fell back to the first mode, which
+        is what the flat `task_mode` string defaulted to before the block
+        was nested. A default mode is invisible in the config file, so the
+        run would train a task the file does not describe -- the same
+        argument that refuses TWO enabled, applied to none.
+        """
+        import pytest
+
+        from mol.design.config import DesignConfig, DesignConfigError
+
+        cfg = {"enable": True,
+               "task_mode": {"abselector": {"full_fold": 0.2,
+                                            "loop_fold": 0.2,
+                                            "loop_design": 0.6}}}
+        assert DesignConfig(cfg, validate=False).mode is None
+        with pytest.raises(DesignConfigError, match="no task mode"):
+            DesignConfig(cfg)
 
     def test_the_draw_is_still_consumed(self, tmp_path):
         # The mode draw must keep taking one value from the stream, or every
@@ -673,8 +703,10 @@ class TestGenerateDecidesTheCropMix:
     def _dataset(**design):
         from mol.data.pipeline.dataset import BaseSingleDataset
 
-        cfg = {"enable": True, "task_mode": "abselector",
-               "crop_spatial_only": True}
+        mode = design.pop("task_mode", "abselector")
+        cfg = {"enable": True, "crop_spatial_only": True,
+               "task_mode": {m: {"enable": m == mode}
+                             for m in ("abselector", "generate")}}
         cfg.update(design)
         ds = BaseSingleDataset.__new__(BaseSingleDataset)
         ds.design_configs = cfg
@@ -1037,8 +1069,9 @@ class TestGeneratePinsTheCropMode:
     def _dataset(**design):
         from mol.data.pipeline.dataset import BaseSingleDataset
 
-        cfg = {"enable": True, "task_mode": "abselector",
-               "crop_mode": "paratope+epitope"}
+        mode = design.pop("task_mode", "abselector")
+        cfg = {"enable": True, "crop_mode": "paratope+epitope",
+               "task_mode": {mode: {"enable": True}}}
         cfg.update(design)
         ds = BaseSingleDataset.__new__(BaseSingleDataset)
         ds.design_configs = cfg

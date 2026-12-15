@@ -229,12 +229,18 @@ class TestCounterPlumbing:
 
         from mol.data.pipeline.dataset import BaseSingleDataset
 
+        from mol.design.config import DesignConfig
+
         get = BaseSingleDataset.template_mask_designed.fget
-        assert get(SimpleNamespace(design_configs={"enable": True})) is True
-        assert get(SimpleNamespace(design_configs={"enable": False})) is False
-        assert get(SimpleNamespace(design_configs=None)) is False
-        assert get(SimpleNamespace(
-            design_configs={"enable": True, "template_mask": False})) is False
+
+        def probe(cfg):
+            return get(SimpleNamespace(design_configs=cfg,
+                                       _design=DesignConfig(cfg, validate=False)))
+
+        assert probe({"enable": True}) is True
+        assert probe({"enable": False}) is False
+        assert probe(None) is False
+        assert probe({"enable": True, "template_mask": False}) is False
 
     def test_the_config_defaults_on(self):
         from tests.test_design_eval_set import build

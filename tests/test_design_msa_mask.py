@@ -307,8 +307,11 @@ class TestDatasetProperties:
 
         from mol.data.pipeline.dataset import BaseSingleDataset
 
+        from mol.design.config import DesignConfig
+
         rate = float((msa or {}).get("column_dropout", 0.0) or 0.0)
-        stub = SimpleNamespace(design_configs=design, _msa_column_dropout=rate)
+        stub = SimpleNamespace(design_configs=design, _msa_column_dropout=rate,
+                               _design=DesignConfig(design, validate=False))
         stub.msa_mask_designed = BaseSingleDataset.msa_mask_designed.fget(stub)
         stub.msa_column_dropout = (
             BaseSingleDataset.msa_column_dropout.fget(stub))

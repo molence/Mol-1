@@ -26,13 +26,7 @@ from pathlib import Path
 from mol.config.types import GlobalConfigValue, ListValue
 
 MOL_ROOT_DIR = os.environ.get("MOL_ROOT_DIR", str(Path.home()))
-
-# The Protenix 2026.01.01 data release, fetched by
-# scripts/database/fetch_protenix_data.sh. Kept in its own subtree rather
-# than merged into MOL_ROOT_DIR because it ships its own `common/`, which
-# would otherwise overwrite Mol-1's.
-PROTENIX_DIR = os.environ.get(
-    "PROTENIX_DIR", os.path.join(MOL_ROOT_DIR, "protenix"))
+PROTENIX_DIR = os.environ.get("PROTENIX_DIR", os.path.join(MOL_ROOT_DIR, "protenix"))
 
 default_test_configs = {
     "sampler_configs": {
@@ -77,19 +71,10 @@ default_weighted_pdb_configs = {
 }
 
 
-# MSAs and templates live under PROTENIX_DIR, not MOL_ROOT_DIR. The global
+# MSAs and templates for protenix live under PROTENIX_DIR. The global
 # `data.msa` / `data.template` defaults point at $MOL_ROOT_DIR/mmcif_msa_template
-# and $MOL_ROOT_DIR/common/seq_to_pdb_index.json, NEITHER of which exists on this
-# box -- so an MSA-enabled run on a protenix set finds nothing and quietly trains
-# on single-sequence features with no templates. That is a silent downgrade of
-# the two inputs worth +0.38 lDDT between them (eval-only arms 477/478/480), and
-# until now the only fix was four `--set` flags per submit, which xids 477-480
-# each carried by hand.
-#
-# Protenix also ships its OWN sequence index (54 MB against the generic 2.2 MB),
-# so pointing only the raw paths here would still miss most lookups.
-#
-# Attached to every protenix dataset, so train and eval resolve the same way.
+# and $MOL_ROOT_DIR/common/seq_to_pdb_index.json. Additional setup is needed for
+# MSA-enabled run on a protenix dataset.
 PROTENIX_MSA_TEMPLATE = {
     "msa": {
         "prot_seq_or_filename_to_msadir_jsons": ListValue(
@@ -126,45 +111,78 @@ data_configs = {
     # For SFT: Antibody CDR design: blank CDR loops at load time. Off by default.
     "design": {
         "enable": False,
-        # design sample: "abselector" (CDRs only) : "generate"
-        # (also designs a random span on a full_fold sample).
-        "task_mode": "abselector",
-        # Used with task_mode "abselector".
-        # For "generate" full_fold is set to 1.0 rest are ignored
-        "full_fold": 0.2,
-        "loop_fold": 0.2,
-        "loop_design": 0.6,
-        "loop_design_rate": 0.5,
+        # Enable only one mode at a time.
+        "task_mode": {
+            # CDR loops on antibody data. A structure with no CDR table can
+            # only ever FOLD here, which is why `generate` exists.
+            "abselector": {
+                # The default task, stated as data rather than as a code
+                # fallback: a run's recorded config shows which mode it
+                # trained. Turning `generate` on means turning this off --
+                # two enabled is refused, not resolved by precedence.
+                "enable": True,
+                # Schedule over the three sample kinds; must sum to 1.
+                "full_fold": 0.2,
+                "loop_fold": 0.2,
+                "loop_design": 0.6,
+                # Chance a CDR residue inside a designed loop is blanked.
+                "loop_design_rate": 0.5,
+                # The Fv trim. Needs `fv_spans_path`; check_config refuses
+                # crop_to_fv without it rather than letting it look on.
+                "crop_to_fv": False,
+                "fv_spans_path": "",
+            },
+            # A region on any corpus, antibody or not.
+            "generate": {
+                "enable": False,
+                # Chance a full_fold sample designs at all. Below 1.0 on
+                # purpose: the rest stay plain folding, which is what the
+                # prior-erosion guard measures against.
+                "design_rate": 0.6,
+                # Fallback region size, used when a shape states none.
+                "span_min": 15,
+                "span_max": 30,
+                # Chance the region must touch another chain. 1.0 = PPI only.
+                "interface_bias": 0.5,
+                # `spatial`: a ball in 3-D, not a run of residue numbers.
+                # It changes BOTH span units -- span_min becomes a radius
+                # in ANGSTROM, span_max a cap on the RESIDUE COUNT.
+                # See mol/design/shapes.py: DesignShape.ball.
+                "shape": {
+                    "single": {"weight": 0.3, "span_min": 10, "span_max": 25,
+                               "spatial": True},
+                    "multi": {"weight": 0.3, "span_min": 10, "span_max": 20,
+                              "n_min": 2, "n_max": 4, "spatial": True},
+                    "chain": {"weight": 0.4},
+                    # Keep a motif, design the rest of its chain. 0 = off.
+                    # Here the ball is the KEPT motif, so interface_bias
+                    # scaffolds a binding site rather than designing one.
+                    "scaffold": {"weight": 0.4, "span_min": 12,
+                                 "span_max": 30, "spatial": True},
+                },
+            },
+        },
+        # SHARED BY ALL MODES
+        # How much of the chosen region is actually erased.
         "mask_full_prob": 0.5,
         "mask_ratio_min": 0.15,
-        # Off by default: the trim needs `fv_spans_path`, and check_config
-        # refuses crop_to_fv without it rather than letting it look enabled.
-        "crop_to_fv": False,
-        "context_cutoff": 8.0,
-        "fv_spans_path": "",
-        "crop_mode": "paratope+epitope",
-        "crop_spatial_only": True,
-        # generate only. Chance a full_fold sample designs.
-        "full_fold_design_rate": 0.8,
-        "full_fold_span_min": 5,
-        "full_fold_span_max": 30,
-        # generate only. Chance the span must touch another chain. 1.0 = PPI only.
-        "interface_bias": 0.5,
-        # Blank the MSA where the sequence is blanked. See mol/design/msa_mask.py
-        "msa_mask": True,
-        # DIAGNOSTIC: blank identity N residues either side of the designed
-        # span, without designing them. 0 = off. mol/design/context_ablation.py
-        "context_ablation_radius": 0,
-        # Blank templates where the sequence is blanked. mol/design/template_mask.py
-        "template_mask": True,
         # Residue identity mechanism: "sequence" : "codebook"
         "identity": "codebook",
         "codebook_reference": "zero",
-        # Flag to log codebook recall and precision metrics to w&b.
         "per_class_metrics": True,
-        # Epitope marks. The four shares are boltzgen's shipped
-        # defaults and must sum to 1; specify_none=1.0 switches the marks
-        # off while leaving the draw order intact.
+        # Which tokens the crop is told the task is about.
+        "crop_mode": "paratope+epitope",
+        "crop_spatial_only": True,
+        "context_cutoff": 8.0,
+        # Leak masking. See mol/design/{msa_mask,template_mask}.py
+        "msa_mask": True,
+        "template_mask": True,
+        # DIAGNOSTIC: blank identity N residues either side of the designed
+        # region without designing them. 0 = off.
+        "context_ablation_radius": 0,
+        # Epitope marks. The four shares are boltzgen's shipped defaults
+        # and must sum to 1; specify_none=1.0 switches the marks off while
+        # leaving the draw order intact.
         "specify_binding_sites": True,
         "specify_binding": 0.15,
         "specify_not_binding": 0.075,

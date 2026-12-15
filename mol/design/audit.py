@@ -65,6 +65,8 @@ import sys
 from typing import Any, Mapping, Optional, Sequence
 
 from dfutils.launch import RunSpec
+
+from mol.design.config import DesignConfig
 from dfutils.stats.conformance import (RateCheck, Tally, conformance_markdown,
                                        conformance_rows)
 # What wrote each corpus's bioassembly pickles -- a biotite `BondList` does
@@ -111,7 +113,7 @@ GUARANTEEING_CROP_MODES = ("paratope", "paratope+epitope", "loops")
 #: arrive with this much own-chain context, so the alarm and the guarantee
 #: are the same number by construction. A violation after 2026-12-12 means
 #: the producer's guard was bypassed, which is what an alarm should mean.
-from mol.design.task import MIN_OWN_CONTEXT as STRANDED_CONTEXT  # noqa: E402
+from mol.design.shapes import MIN_OWN_CONTEXT as STRANDED_CONTEXT  # noqa: E402
 
 
 def observe_sample(blanked: Any, feats: Mapping[str, Any]) -> dict[str, Any]:
@@ -171,7 +173,18 @@ def observe_sample(blanked: Any, feats: Mapping[str, Any]) -> dict[str, Any]:
         if len(chain) == len(designed):
             on_chain = np.isin(chain, np.unique(chain[designed]))
             own_chain_context = int((on_chain & ~designed).sum())
+    # WHICH SHAPE drew this region, off the blanker's own notes. The
+    # stranded invariant below cannot be decided by counting context
+    # tokens alone: a `chain` design has zero own-chain context BY
+    # CONSTRUCTION -- its context is the partner, which is why the shape
+    # is only realisable where a partner exists -- and a span the crop
+    # stranded has zero for a completely different reason. The count is
+    # identical; only the shape distinguishes them.
+    shape = next((note.split("=", 1)[1]
+                  for note in (getattr(blanked, "notes", None) or [])
+                  if isinstance(note, str) and note.startswith("shape=")), "")
     return {
+        "shape": shape,
         "banked_paratope": banked_paratope,
         "banked_epitope": banked_epitope,
         "crop_tokens": int(len(np.asarray(design_mask)))
@@ -209,6 +222,9 @@ class DesignAudit:
 
     def __init__(self, design_configs: Mapping[str, Any]) -> None:
         self.cfg = dict(design_configs)
+        #: Resolved view of the same config -- which mode is on and
+        #: which block a knob belongs to. See mol.design.config.
+        self.design = DesignConfig(self.cfg, validate=False)
         self.tally = Tally()
         self.n = 0
         #: violation name -> (count, one example message). The first example
@@ -252,7 +268,7 @@ class DesignAudit:
         from mol.design.task import task_for
 
         return task_for(self.cfg).crop_mode(
-            str(self.cfg.get("crop_mode", "paratope")))
+            str(self.design.shared("crop_mode", "paratope")))
 
     # -- accumulation ------------------------------------------------------
     def observe(self, obs: Optional[Mapping[str, Any]]) -> None:
@@ -292,7 +308,12 @@ class DesignAudit:
             if obs["design_tokens_post_crop"]:
                 t.hit("design.survived_crop")
         context = obs.get("own_chain_context")
-        if context is not None:
+        # A whole-chain design is not evidence about stranding either way,
+        # so it stays out of the RATE as well as out of the invariant --
+        # counting it as "insufficient" reported a healthy run at 0.745
+        # and made the rate unreadable at exactly the shape mix that
+        # motivates the mode.
+        if context is not None and obs.get("shape") != "chain":
             t.hit("context.observed")
             t.add("own_chain_context", context)
             if context >= STRANDED_CONTEXT:
@@ -325,7 +346,7 @@ class DesignAudit:
         cfg = self.cfg
         crop_mode = self._crop_mode
 
-        if not cfg.get("crop_to_fv", False) and obs["trimmed_residues"]:
+        if not self.design.of("abselector", "crop_to_fv", False) and obs["trimmed_residues"]:
             self._flag("crop_to_fv",
                        f"crop_to_fv is False yet {obs['trimmed_residues']} "
                        f"residues were trimmed as constant domain")
@@ -367,7 +388,7 @@ class DesignAudit:
                 f"survives, but {obs['n_binding']} marked residues reached "
                 f"the loss as 0")
 
-        if not cfg.get("specify_binding_sites", True) and obs["binding_task"]:
+        if not self.design.shared("specify_binding_sites", True) and obs["binding_task"]:
             self._flag("specify_binding_sites",
                        "specify_binding_sites is False yet a binding task "
                        f"({obs['binding_task']}) was drawn")
@@ -400,8 +421,16 @@ class DesignAudit:
                 f"into a {obs['crop_tokens']} crop)")
 
         # The xid 439 alarm. See STRANDED_CONTEXT.
+        #
+        # NOT for `chain`: designing a whole chain leaves no own-chain
+        # context by construction, and the shape is only drawn where a
+        # partner exists to supply it. Firing here accused 12 of 51
+        # samples of a bug on a healthy run -- "all of them correct
+        # behaviour, which is the one thing an invariant may not do", as
+        # the `only_loop_design_blanks` check above puts it.
         context = obs.get("own_chain_context")
-        if context is not None and context < STRANDED_CONTEXT:
+        if (context is not None and context < STRANDED_CONTEXT
+                and obs.get("shape") != "chain"):
             self._flag(
                 "design_region_is_stranded",
                 f"{obs['design_tokens_post_crop']} designed tokens reached "
@@ -409,7 +438,7 @@ class DesignAudit:
                 f"chain, out of a {obs['crop_tokens']}-token crop -- the "
                 f"crop grew somewhere else")
 
-        ratio_min = float(cfg.get("mask_ratio_min", 0.0))
+        ratio_min = float(self.design.shared("mask_ratio_min", 0.0))
         # A short window cannot express a small ratio -- one residue of
         # three is 0.33 whatever the config says -- so this only bites once
         # the window is long enough for the floor to be representable.
@@ -450,9 +479,9 @@ class DesignAudit:
         # use of the mode.
         antibody_data = t.count("instance.present") > 0
 
-        if (antibody_data and cfg.get("crop_to_fv", False)
+        if (antibody_data and self.design.of("abselector", "crop_to_fv", False)
                 and t.total("trimmed_residues") == 0):
-            path = cfg.get("fv_spans_path") or ""
+            path = self.design.of("abselector", "fv_spans_path", "") or ""
             out["crop_to_fv_is_inert"] = (
                 f"crop_to_fv is True but not one of {self.n} samples trimmed "
                 f"a residue. fv_spans_path is {path!r}" +
@@ -466,16 +495,17 @@ class DesignAudit:
         # but not one of 60 samples drew it" on a run that was designing
         # perfectly well -- `full_fold_design_rate` is its switch.
         if self._generate:
-            rate = _as_float(cfg.get("full_fold_design_rate")) or 0
+            rate = _as_float(self.design.of("generate", "design_rate")) or 0
             if rate > 0 and t.count("design.drawn") == 0:
                 out["nothing_is_ever_designed"] = (
-                    f"task_mode=generate with full_fold_design_rate="
-                    f"{cfg.get('full_fold_design_rate')} but not one of "
+                    f"task_mode=generate with design_rate="
+                    f"{self.design.of('generate', 'design_rate')} but not one of "
                     f"{self.n} samples blanked a residue")
-        elif (_as_float(cfg.get("loop_design")) or 0) > 0 \
+        elif (_as_float(self.design.of("abselector", "loop_design")) or 0) > 0 \
                 and t.count("mode.loop_design") == 0:
             out["nothing_is_ever_designed"] = (
-                f"loop_design is configured at {cfg.get('loop_design')} but "
+                f"loop_design is configured at "
+                f"{self.design.of('abselector', 'loop_design')} but "
                 f"not one of {self.n} samples drew it")
 
         if t.count("mode.loop_design") and t.total("blanked_residues") == 0:
@@ -484,7 +514,7 @@ class DesignAudit:
                 f"none blanked a residue -- the cdr_group annotation is "
                 f"missing or all-zero, so the blanker finds no loops")
 
-        if (antibody_data and cfg.get("specify_binding_sites", True)
+        if (antibody_data and self.design.shared("specify_binding_sites", True)
                 and t.count("binding.observed") == 0):
             out["binding_sites_never_drawn"] = (
                 "specify_binding_sites is True but no sample drew a binding "
@@ -522,7 +552,10 @@ class DesignAudit:
             elif no_instances:
                 expected = None
             else:
-                expected = _as_float(cfg.get(mode))
+                # The schedule shares belong to the abselector block
+                # whichever mode runs -- `generate` PINS them, and a
+                # pin is only visible against the value it overrides.
+                expected = _as_float(self.design.of("abselector", mode))
             rows.append((f"mode.{mode}", t.count(f"mode.{mode}"), self.n,
                          expected, f"data.design.{mode}"))
         # Under `generate` the mode shares above are all pin and carry no
@@ -531,8 +564,8 @@ class DesignAudit:
         # judge. Absent under `abselector`, where it is never read.
         if generate:
             rows.append(("full_fold_design_rate", t.count("design.drawn"),
-                         self.n, _as_float(cfg.get("full_fold_design_rate")),
-                         "data.design.full_fold_design_rate"))
+                         self.n, _as_float(self.design.of("generate", "design_rate")),
+                         "data.design.task_mode.generate.design_rate"))
         # Diagnostics, no configured target -- `expected=None` prints the
         # number without a verdict. The loud path for both is the
         # per-sample invariant; a red row here would report it twice.
@@ -545,12 +578,12 @@ class DesignAudit:
                      f"context tokens"))
         rows.append(("mask_full_prob", t.count("window.full"),
                      t.count("window.observed"),
-                     _as_float(cfg.get("mask_full_prob")),
+                     _as_float(self.design.shared("mask_full_prob")),
                      "data.design.mask_full_prob"))
         observed_binding = t.count("binding.observed")
         for task in BINDING_TASKS:
             rows.append((f"binding.{task}", t.count(f"binding.{task}"),
-                         observed_binding, _as_float(cfg.get(task)),
+                         observed_binding, _as_float(self.design.shared(task)),
                          f"data.design.{task}"))
         # No configured target: a diagnostic, not a claim. `expected=None`
         # makes the table print it without a verdict rather than inventing
@@ -808,6 +841,13 @@ def dataset_params(configs: Any, dataset_name: str, dataset_dir: str = "",
 
     design = dict(configs.data.design.to_dict())
     design["enable"] = True
+    # Forcing `enable` is not enough under the nested form: with no mode
+    # on, `DesignConfig.mode` is None and nothing is designed. Keep the
+    # mode the config already chose, and fall back to abselector so an
+    # audit of a config that never selected one still runs.
+    modes = design.setdefault("task_mode", {})
+    if not any((modes.get(m) or {}).get("enable") for m in modes):
+        modes.setdefault("abselector", {})["enable"] = True
     params.update(
         name=dataset_name,
         cropping_configs=configs.data[cropping_source].cropping_configs.to_dict(),
@@ -868,8 +908,15 @@ def resolve_config(spec_path: str, overrides: Sequence[str] = ()) -> Any:
     # swallows, and the next flag then eats the one after it. This is
     # exactly what `mol/config/parser.py:parse_sys_args` does, so the audit
     # tokenises the argv the same way the trainer will.
-    return parse_configs({**configs_base, "data": data_configs},
-                         arg_str=shlex.join(argv), fill_required_with_null=True)
+    resolved = parse_configs({**configs_base, "data": data_configs},
+                             arg_str=shlex.join(argv),
+                             fill_required_with_null=True)
+    # A config that does not resolve to exactly one task mode would be
+    # refused at submit, so refuse it HERE -- auditing or stepping through a
+    # pipeline no run could ever launch is the failure this function exists
+    # to prevent.
+    DesignConfig.from_configs(resolved)
+    return resolved
 
 
 def draw(configs: Any, n: int, dataset_name: str, seed: int = 42,

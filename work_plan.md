@@ -2339,8 +2339,12 @@ design run crops and Task 12's A/B is next, so it is the user's call, not a
 silent fix. One line when wanted:
 
 ```
-data.design.fv_spans_path: /mnt/shared_storage/datasets/pdb_antibody/4_numbering/domains.parquet
+data.design.task_mode.abselector.fv_spans_path: /mnt/shared_storage/datasets/pdb_antibody/4_numbering/domains.parquet
 ```
+
+*Since settled:* the spec sets it (`config/train/generator.yaml:65`), and
+the knob moved under `task_mode.abselector` when `data.design` was nested by
+mode -- the Fv trim is antibody vocabulary and `generate` never reads it.
 
 `tests/test_design_audit.py::TestEndToEnd::test_crop_to_fv_is_inert_in_the_shipped_spec`
 pins the defect so it cannot be fixed silently and then quietly regress; its
@@ -2715,6 +2719,254 @@ equivalent has no such number, and the argument above says it should cost
 near zero because the masked state is already in distribution — but that
 is an argument, not a measurement. Worth an arm if a design run's geometry
 numbers look off.
+
+### The design config, nested by mode (2026-12-14)
+
+`data.design` was 34 flat keys. Which mode read which was discoverable only
+by grepping, and three bugs came out of exactly that: a knob documented
+"generate only" was read on the abselector path, `crop_to_fv` was set on a
+corpus with no Fv to trim, and shape weights were applied to samples that
+could never realise them.
+
+It is now nested by owner. Each mode holds the knobs it alone reads; the
+knobs both modes read stay at the top level.
+
+```
+data.design
+  enable
+  task_mode
+    abselector   enable, full_fold, loop_fold, loop_design,
+                 loop_design_rate, crop_to_fv, fv_spans_path
+    generate     enable, design_rate, span_min, span_max, interface_bias,
+                 shape {single, multi, chain, scaffold}
+  <shared>       mask_full_prob, mask_ratio_min, identity,
+                 codebook_reference, crop_mode, crop_spatial_only,
+                 context_cutoff, msa_mask, template_mask, specify_*,
+                 binding_*, per_class_metrics, context_ablation_radius
+```
+
+**Exactly one mode may be enabled.** Two is refused by
+`DesignConfig.validate`, not resolved by precedence: a precedence rule is
+invisible in the config file, so the run would train a task the file does
+not appear to describe. Zero enabled falls back to `abselector`, which is
+what the shipped spec turns on and what the flat `task_mode` defaulted to.
+
+**One reader, `mol/design/config.py` (139 lines).** `DesignConfig` is the
+only thing that knows the nesting. Call sites ask questions --
+`enabled`, `mode`, `shared(key)`, `of(mode, key)`, `active(key)`,
+`block(mode)` -- instead of indexing a dict and hoping the key is where
+they remember. `from_configs` takes the whole config object, so the
+trainer, the audit, `check_config`, `dump_design_cif.py` and the notebook
+all resolve the same way and cannot disagree.
+
+**Shapes became classes, `mol/design/shapes.py` (471 lines).** `DesignShape`
+holds everything reusable -- feasibility, residue selection, run-finding,
+centroids, and the sequence-vs-spatial split; each kind is a subclass that
+declares what it needs: `SingleSpan`, `MultiSpan`, `WholeChain`,
+`Scaffold`, `CdrLoops`. Two consequences worth stating:
+
+- **`realisable`.** A shape names the compositions it can actually be drawn
+  on (`WholeChain` is `("prot+partner", "multi_prot")` -- designing the only
+  chain in a monomer leaves nothing to condition on). Weights are
+  normalised over the realisable set per structure, so a weight can no
+  longer be spent on a sample that silently falls back.
+- **`spatial`.** Every region shape takes it. `False` picks a run of
+  sequence neighbours; `True` picks nearest residues in 3-D, which is the
+  shape an epitope or a discontinuous paratope actually has.
+
+`AbselectorTask` now reaches the CDR path through `CdrLoops` rather than a
+parallel code path, so both modes draw regions through the same base class.
+`task.py` lost 245 lines to this (871 → 626).
+
+**No back-compatibility shims.** The flat form landed after the fork and
+nothing outside this repo reads it, so the `normalise()`/`LEGACY` adapter
+and the three `_design_*` wrappers in `task.py` were deleted rather than
+kept. Every `--set data.design.<flat>` in `TODO`, `launch_full_run.sh`,
+`scripts/dump_design_cif.py`, the notebook control panel and the
+`check_config` error messages was rewritten to the nested path. A stale
+flat `--set` is **refused** by the config parser (`unrecognized arguments:
+--data.design.full_fold`), so a missed one fails at submit rather than
+training something else -- except in `check_design_consistency`, which
+reads the flags as a flat dict *before* the parser and would simply not
+see the mode. That is why the sweep had to cover every file, not only the
+ones a run parses.
+
+*Measured:* **1305 passed / 16 skipped / 27 subtests**, unchanged across the
+migration.
+
+### `spatial` selects a BALL, not the N nearest (2026-12-14)
+
+Under `spatial`, ``span_min`` is now a **radius in angstrom** rather than a
+residue count, and ``span_max`` plays no part: the region is every
+designable residue of the chain within that radius of a uniformly-drawn
+seed centroid, and how many that comes to is the STRUCTURE's answer.
+
+**Why the old reading was wrong.** "The N nearest" is a count wearing a
+distance's clothes. It takes the same number of residues from a loosely
+packed surface loop as from a buried core, so "a 15-residue spatial
+region" was a different physical neighbourhood in every sample -- which
+makes the spatial arm uninterpretable as a *physical* question. A radius
+asks one question the same way everywhere.
+
+**What a radius buys**, measured on 250 `design_train` chains, 3 draws per
+chain -- median designable residues per ball:
+
+| radius A | 6 | 8 | 10 | 12 | 14 | 16 | 20 |
+|---|---|---|---|---|---|---|---|
+| median residues | 5 | 10 | 16 | 25 | 36 | 48 | 71 |
+| p10 - p90 | 3-7 | 6-14 | 10-23 | 14-38 | 19-54 | 25-68 | 41-104 |
+
+The table is in `mol/config/data.py` beside the knob, because the unit
+change is invisible otherwise: the same literal `15` means 15 residues
+with `spatial: false` and ~42 residues with `spatial: true`.
+
+**MIN_OWN_CONTEXT survives the change, in both directions.** For a
+designed ball it is a CAP -- a radius big enough to swallow the chain is
+trimmed to the nearest `n - 20`, because a region that eats its own chain
+trained at 16.5 A designed-RMSD. For `Scaffold` the same constant is a
+FLOOR, because there the ball is the KEPT motif and therefore IS the
+context: a radius reaching only 3 residues is grown to the next-nearest
+20 rather than leaving the designed remainder stranded.
+
+`self.radius` is kept as a float BEFORE the int cast `span_min` gets as a
+count, so a fractional radius survives; `MultiSpan` forwards it unrounded
+to the `SingleSpan` it builds per region. Ten tests pin the semantics,
+including that a ball may exceed `span_max` (the change's whole point) and
+that 7.6 A is not quietly 7.
+
+**Open, and it matters for the shipped config:** `interface_bias` is
+**inert on the spatial path**. `SingleSpan._spatial` never consults it --
+only the sequence path's `_design_span` does. With `spatial: true` now
+shipping for `single` and `multi`, `interface_bias: 0.5` states something
+the run does not do. The faithful fix is to draw the ball's SEED from
+interface residues with probability `interface_bias`, which is the direct
+analogue of what the sequence path does with its segment choice.
+
+*Measured:* suite **1315 passed / 16 skipped / 27 subtests**. Smoke test on
+`design_overfit` through the real dataloader at `design_rate=1.0`: 30/30
+samples designed, median 76 designed tokens post-crop; with `chain`
+weighted off the own-chain context floor held at min 48 against a floor of
+20, and the zero-context samples were `WholeChain` draws, which have no
+own-chain context by construction. **xid 510** is the training arm.
+
+### "MSAs off" never closed the profile leak (2026-12-14)
+
+**`data.msa.enable_prot_msa: false` does not remove `profile`.** It removes
+the HOMOLOGS. With no homologs, `profile` is a one-hot of the native
+residue -- and `InputFeatureEmbedder` folds it into `s_inputs`, which
+reaches the diffusion module. So the "MSAs OFF for correctness" line in
+`config/train/generator.yaml` bought nothing: every design run that
+predates `mol/design/msa_mask.py` trained with the answer in its inputs.
+
+Measured on `design_overfit` through the real `get_datasets` path, one
+sample, 29 designed tokens:
+
+| | profile mass at designed tokens | `profile.argmax` == native identity |
+|---|---|---|
+| `msa_mask: false` (every pre-2026-12-13 run) | 29.0 | **100.0%** |
+| `msa_mask: true` (the default since) | 29.0 | **0.0%** |
+
+The mass is unchanged because a masked column is one-hot at X, not zeros --
+which is what an all-X column actually produces.
+
+**This is the leading explanation for the xid 460 discrepancy**, and it is
+simpler than `mol/design/permutation.py`. xid 460's recorded config
+(`/mnt/shared_storage/runs/mol1-sft/00000460_protenix-gen_lr/config.yaml`,
+2026-12-11) has `enable_prot_msa: false` and **no `msa_mask` key at all** --
+the feature landed in 8003998 on 2026-12-13. So 460 trained with the leak,
+logged `codebook/recovery` 0.831, and reloading `2899.pt` under today's code
+-- where the mask defaults ON -- gives 0.025.
+
+**The decisive test, not yet run:** reload `2899.pt` with
+`--set data.design.msa_mask=false` and see whether recovery returns to
+~0.83. If it does, 460's number was reading the profile, not predicting,
+and `permutation.py` is exonerated. Same shape as xid 507/508 (60 steps,
+`lr=1e-12`), so ~17 minutes on one node.
+
+**It also means the MSA-mask dropout sweep understates the mask's value.**
+That sweep priced masking against a baseline that was itself leaking.
+
+### Five selector changes, read off BoltzGen (2026-12-14)
+
+Source read: `/mnt/user_storage/Projects/boltzgen/src/boltzgen/data/select/protein.py`
+and `data/crop/multimer.py`, per the "verify against installed source" rule.
+Suite after: **1330 passed, 16 skipped, 0 failed.** Catalogue updated:
+`docs/sft/training_tasks.md` §3.2, §3.3, §10, §12.
+
+**1. `scaffold` weight 0.0 -> 0.4.** It shipped off and had never been
+trained. BoltzGen draws scaffold as the single most likely task on a
+monomer -- 0.5 against motif's 0.3 (`data/const.py:3273`, key
+`1prot_0nonprot`) -- and a monomer is exactly where `chain` is
+unrealisable, so at 0.0 every monomer was split between `single` and
+`multi` and never scaffolded. Resolved mix now: monomer 0.30/0.30/-/0.40,
+complex 0.21/0.21/0.29/0.29.
+
+**2. Spatial radius 15 A -> 10 A (12 A for `scaffold`).** Measured on 40
+`design_train` structures, 400 draws per radius:
+
+| radius A | 8 | 10 | 12 | 15 |
+|---|---|---|---|---|
+| median residues | 11 | 18 | 27 | 44 |
+| p90 | 15 | 24 | 38 | 61 |
+| max | 18 | 30 | 52 | 86 |
+| % over 25 residues | 0% | 3.5% | 58% | 93% |
+
+At 15 A, 93% of "regions" were over 25 residues. That is a sub-domain, and
+it is what xid 510 is currently training on.
+
+**3. `span_max` under `spatial` is now a ceiling on the RESIDUE COUNT.** It
+was unused. BoltzGen's equivalent is `max_tokens` on its distance-ordered
+walk (`data/crop/multimer.py:413`). At the new 10 A it bites on 3.5% of
+draws -- a tail guard, not a second size knob. `MIN_OWN_CONTEXT` still
+outranks it in both directions. Shipped `scaffold` motif now lands at
+p10/50/90 = 20/27/30 residues; uncapped at 12 A it reached 49.
+
+**4. `interface_bias` was INERT on the spatial path.** It shipped at 0.5
+and was read only by `task._design_span`, so every `spatial: true` arm --
+including xid 510 -- trained with the knob doing nothing. It now biases the
+SEED, the one draw that decides where a ball lands. Measured, fraction of
+regions touching another chain: **68% at 0.0 -> 80% at 0.5.**
+
+On `scaffold` the knob INVERTS, deliberately: that ball is the KEPT motif,
+so the bias holds a binding site fixed and rebuilds the protein around it --
+motif scaffolding as the literature means it. New arm T6b in the catalogue.
+
+**5. Bug found by a test written for (3): `span_max = max(span_min,
+span_max)` mixed units.** On the sequence path both are residue counts and
+raising the max is a kindness; spatially they are a count and a DISTANCE, so
+the line read `max(10 A, 15 residues)` and silently raised every cap to the
+radius -- a cap of 15 under a 40 A radius came back as 40. Now
+sequence-only. The shipped config was unaffected (every radius was already
+below its cap), so this would have surfaced as a quietly wrong experiment
+rather than an error.
+
+**Not ported, and why.** BoltzGen's `resect_and_reindex`
+(`data/select/protein.py:620`) renumbers each design/keep block as its own
+`feature_asym_id` with `feature_res_idx = arange` and drops 1-4 residues at
+each boundary -- that is what enables VARIABLE-LENGTH scaffolding. Porting
+it is a feature-pipeline change, not a selection change: Mol-1 feeds
+`residue_index` to `RelativePositionEncoding`
+(`mol/model/modules/embedders.py:147-154`) as a clipped relative offset, so
+hiding the gap length means renumbering `residue_index` and `asym_id`, and
+`asym_id` is what the chain-permutation loss alignment keys on -- the path
+already emitting fallback warnings in xid 510. Selection-level resection
+alone would NOT close it: dropped residues still leave a `residue_index` gap
+of the true length. Note also that BoltzGen carries this at **weight 0 in
+its default table** -- it switches on only under `chain_reindexing`. This is
+a different task, not a bug in ours.
+
+Also not ported: their `neighborhood_size` contiguous window. Each token
+their distance-ordered walk accepts drags in a whole sequence window
+(2-18 residues, sampled per sample), so their region is spatially compact
+AND composed of runs. Ours is a bare set of residues, which is why a spatial
+`scaffold` leaves ~9 designed sequence pieces where a sequence one leaves 2.
+This is the highest-value remaining borrow.
+
+Correction to an earlier note in this file: `design_neighborhood_sizes:
+[2..18]` is the size of that window, NOT the region. The region size is
+`num_crop`, drawn UNIFORMLY over the chain length
+(`data/select/protein.py:668`) -- so BoltzGen's regions vary from a few
+residues to a whole chain.
 
 ### Success criteria
 

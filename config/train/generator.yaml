@@ -25,8 +25,9 @@ env:
   ANYSCALE_SKIP_PYTHON_DEPENDENCY_TRACKING: "1"
 
 flags:
-  # diffusion_batch_size: 16
-  # model.N_cycle: 4
+  # TODO RAJESH ILANGO: Remove after debugging
+  diffusion_batch_size: 16
+  model.N_cycle: 4
   # train_crop_size: 256
 
   # -- identity and bookkeeping
@@ -44,14 +45,24 @@ flags:
   warmup_steps: 50
 
   # -- MSAs and templates OFF, for two independent reasons.
-  #    TODO Rajesh Ilango: implement the masking fix and re-enable MSAs and templates.
+  #    TODO Rajesh Ilango: turn these back ON -- the blocker below is gone.
   #
   # 1. Correctness. msa[0] and `profile` are built from the NATIVE entity
   #    sequence (msa_featurizer.py:490), which the runtime blanker never
   #    touches -- it edits atom_array only. So at a blanked CDR position the
   #    profile's argmax IS the answer, the sequence head learns to copy it,
-  #    and the loss curve looks BETTER. See docs/sft/ Task 7a; the masking
-  #    fix is not implemented yet, so these must stay off until it is.
+  #    and the loss curve looks BETTER.
+  #
+  #    The masking fix IS now implemented -- mol/design/{msa_mask,
+  #    template_mask}.py, both on by default. Measured on design_overfit:
+  #    profile.argmax == native identity at designed tokens is 100% with
+  #    data.design.msa_mask off and 0% with it on.
+  #
+  #    NOTE turning enable_prot_msa off never closed this. It removes the
+  #    HOMOLOGS, not `profile` -- and with no homologs `profile` is a
+  #    perfect one-hot of the native residue, which the input embedder
+  #    folds into s_inputs and so into the DIFFUSION module. That is the
+  #    leading explanation for xid 460's 0.831 logged vs 0.025 on reload.
   # 2. enable_rna_msa eagerly loads $MOL_ROOT_DIR/rna_msa/
   #    rna_sequence_to_pdb_chains.json at construction, which this cache
   #    does not have -- and an antibody has no RNA to align anyway.
@@ -61,8 +72,10 @@ flags:
   # The Fv trim, on with the table it needs. check_config refuses one
   # without the other, so these two move together.
   data.design.enable: true
-  data.design.crop_to_fv: true
-  data.design.fv_spans_path: /mnt/shared_storage/datasets/pdb_antibody/4_numbering/domains.parquet
+  # Which task. Exactly one mode may be on; there is no default.
+  data.design.task_mode.abselector.enable: true
+  data.design.task_mode.abselector.crop_to_fv: true
+  data.design.task_mode.abselector.fv_spans_path: /mnt/shared_storage/datasets/pdb_antibody/4_numbering/domains.parquet
   data.train_sets:
     - design_train
   data.test_sets: []

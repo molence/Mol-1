@@ -8,13 +8,15 @@ import logging
 from pathlib import Path
 from typing import Any
 
+# ONE error class for "this design config cannot do what it says it will",
+# defined where the config is resolved and re-exported here. Two classes of
+# the same name was a trap: `except mol.design.DesignConfigError` silently
+# missed everything `DesignConfig.validate` raises.
+from mol.design.config import DesignConfig, DesignConfigError
+
 __all__ = ["check_config", "DesignConfigError"]
 
 logger = logging.getLogger(__name__)
-
-
-class DesignConfigError(ValueError):
-    """A design configuration that cannot do what it says it will."""
 
 
 def _get(configs: Any, *path: str, default: Any = None) -> Any:
@@ -52,9 +54,10 @@ def check_config(configs: Any) -> dict[str, bool]:
     use_coords = bool(
         _get(configs, "design_sequence_head", "use_coordinates", default=False)
     )
-    blanking = bool(_get(configs, "data", "design", "enable", default=False))
+    blanking = DesignConfig.from_configs(configs, validate=False).enabled
     confidence_only = bool(_get(configs, "train_confidence_only", default=False))
-    identity = str(_get(configs, "data", "design", "identity",
+    design0 = DesignConfig.from_configs(configs, validate=False)
+    identity = str(design0.shared("identity",
                         default="sequence") or "sequence")
 
     # The codebook needs checking even with every head and channel off: it IS
@@ -79,43 +82,49 @@ def check_config(configs: Any) -> dict[str, bool]:
     # Checking here fails at submit instead.
     from mol.design.task import TASK_MODES, task_for
 
-    task_mode = str(_get(configs, "data", "design", "task_mode",
-                         default="abselector") or "abselector")
-    if task_mode not in TASK_MODES:
+    design = DesignConfig.from_configs(configs, validate=False)
+    # Refuse an unresolvable config HERE, where every entry point passes,
+    # rather than letting two enabled modes be resolved by a precedence
+    # rule that is invisible in the config file.
+    design.validate()
+    # `validate` has already refused zero and two modes, so with design ON
+    # this is exactly one name. With design off there is no mode to check.
+    task_mode = design.mode
+    if task_mode is not None and task_mode not in TASK_MODES:
         raise ValueError(
-            f"data.design.task_mode is {task_mode!r}; choose "
+            f"data.design.task_mode has {task_mode!r} enabled; choose "
             f"'abselector' (antibody CDR tasks only) or 'generate' "
-            f"(also designs a random span on a full_fold sample)")
+            f"(designs a region on any corpus)")
 
     # Ask the task what it pins rather than restating it here. This block
     # exists to TELL the reader about the pins; it must not become a second
     # place that decides them.
-    task = task_for({"task_mode": task_mode})
+    task = task_for(design)
     if task.schedule_shares() is not None:
         # The pin is applied in `BaseSingleDataset.design_schedule`, and
         # the run's own recorded config still shows the loop_* values it
         # was given and will not be using -- so without this nothing tells
         # a reader the difference. `check_design_consistency` says the same
         # at submit; this one covers a trainer started directly.
-        ignored = {m: float(_get(configs, "data", "design", m, default=0.0))
+        ignored = {m: float(design.of("abselector", m, 0.0))
                    for m in ("loop_fold", "loop_design")}
         ignored = {m: v for m, v in ignored.items() if v}
         if ignored:
             logger.warning(
-                "data.design.task_mode='generate' pins full_fold=1.0, so %s "
+                "data.design.task_mode.generate pins full_fold=1.0, so %s "
                 "%s ignored. Both name a CDR window and the generate path "
-                "designs a random span instead; set task_mode='abselector' "
-                "to run the CDR tasks.",
+                "designs a random span instead; enable "
+                "data.design.task_mode.abselector to run the CDR tasks.",
                 ignored, "is" if len(ignored) == 1 else "are")
 
         # The other generate pin, applied in
         # `BaseSingleDataset.crop_spatial_only`. Same reason as above: the
         # recorded config still reads True and nothing else would tell a
         # reader the crop mix was base Mol-1's rather than spatial-only.
-        if bool(_get(configs, "data", "design", "crop_spatial_only",
+        if bool(design.shared("crop_spatial_only",
                      default=True)):
             logger.warning(
-                "data.design.task_mode='generate' pins "
+                "data.design.task_mode.generate pins "
                 "crop_spatial_only=False, so the crop method mix is base "
                 "Mol-1's. Barring ContiguousCropping outright is too blunt: "
                 "a generate task mask is ONE contiguous run on one chain, "
@@ -124,33 +133,36 @@ def check_config(configs: Any) -> dict[str, bool]:
 
         # The third generate pin, applied in
         # `BaseSingleDataset.design_crop_mode`.
-        mode = str(_get(configs, "data", "design", "crop_mode",
+        mode = str(design.shared("crop_mode",
                         default="paratope") or "paratope")
         if task.crop_mode(mode) != mode:
             logger.warning(
-                "data.design.task_mode='generate' pins crop_mode='span' "
+                "data.design.task_mode.generate pins crop_mode='span' "
                 "(config says %r). The rest of the ladder is antibody "
                 "vocabulary; the epitope marks are scattered across the "
                 "partner chain and make the task mask discontiguous, which "
                 "ContiguousCropping cannot honour.", mode)
 
-        rate = float(_get(configs, "data", "design", "full_fold_design_rate",
+        rate = float(design.of("generate", "design_rate",
                           default=0.3))
-        lo = int(_get(configs, "data", "design", "full_fold_span_min", default=5))
-        hi = int(_get(configs, "data", "design", "full_fold_span_max", default=30))
+        lo = int(design.of("generate", "span_min", 5))
+        hi = int(design.of("generate", "span_max", 30))
         if not 0.0 <= rate <= 1.0:
             raise ValueError(
-                f"data.design.full_fold_design_rate is {rate}; it is a "
+                f"data.design.task_mode.generate.design_rate is {rate}; it is "
+                f"a "
                 f"probability and must be in [0, 1]")
         if lo < 1 or hi < lo:
             raise ValueError(
-                f"data.design.full_fold_span_min/max are {lo}/{hi}; need "
+                f"data.design.task_mode.generate.span_min/max are {lo}/{hi}; "
+                f"need "
                 f"1 <= min <= max")
-        bias = float(_get(configs, "data", "design", "interface_bias",
+        bias = float(design.of("generate", "interface_bias",
                           default=0.0))
         if not 0.0 <= bias <= 1.0:
             raise ValueError(
-                f"data.design.interface_bias is {bias}; it is a probability "
+                f"data.design.task_mode.generate.interface_bias is {bias}; it "
+                f"is a probability "
                 f"and must be in [0, 1]")
         if bias == 0.0:
             # Worth saying out loud: the default run designs wherever the
@@ -158,7 +170,8 @@ def check_config(configs: Any) -> dict[str, bool]:
             # of 30 designed regions within 5 A of a partner chain. A run
             # whose point is interface-conditioned refolding wants 1.0.
             logger.warning(
-                "data.design.interface_bias=0 -- the span is drawn "
+                "data.design.task_mode.generate.interface_bias=0 -- the span "
+                "is drawn "
                 "near-uniformly over positions and will usually NOT touch "
                 "another chain. Set it to 1.0 for interface-only design.")
         if rate == 0.0:
@@ -166,13 +179,13 @@ def check_config(configs: Any) -> dict[str, bool]:
             # `generate` behave exactly as `abselector`, and a reader of the
             # W&B config would have no way to know that was intended.
             logger.warning(
-                "data.design.task_mode='generate' with full_fold_design_rate=0 "
-                "is identical to 'abselector'; no full_fold sample will design")
+                "data.design.task_mode.generate with design_rate=0 is "
+                "identical to 'abselector'; no full_fold sample will design")
 
     # Same silent-fallback argument as `identity` above: an unrecognised
     # value would fall through to the zero arm and the run would train a
     # reference geometry nobody asked for, with nothing in the log saying so.
-    reference = str(_get(configs, "data", "design", "codebook_reference",
+    reference = str(design.shared("codebook_reference",
                          default="zero") or "zero")
     if reference not in ("zero", "unk"):
         raise ValueError(
@@ -192,20 +205,19 @@ def check_config(configs: Any) -> dict[str, bool]:
     # An error, not a warning, because the two readings of this config
     # produce materially different training data and only one of them was
     # intended. Set `crop_to_fv: false` to mean it.
-    if blanking and bool(_get(configs, "data", "design", "crop_to_fv",
-                              default=False)):
-        spans = str(_get(configs, "data", "design", "fv_spans_path",
-                         default="") or "")
+    if blanking and bool(design.of("abselector", "crop_to_fv", False)):
+        spans = str(design.of("abselector", "fv_spans_path", "") or "")
         if not spans:
             raise DesignConfigError(
-                "data.design.crop_to_fv is True but data.design.fv_spans_path "
-                "is empty, so the Fv trim would silently never run and the "
+                "data.design.task_mode.abselector.crop_to_fv is True but "
+                "...abselector.fv_spans_path is empty, so the Fv trim would silently never run and the "
                 "constant domains would stay in the crop. Point it at the "
                 "spans parquet, or set crop_to_fv=False."
             )
         if not Path(spans).exists():
             raise DesignConfigError(
-                f"data.design.fv_spans_path={spans!r} does not exist. The "
+                f"data.design.task_mode.abselector.fv_spans_path={spans!r} "
+                f"does not exist. The "
                 "table is read lazily at the first sample, so this would "
                 "otherwise surface as a dataloader worker crash minutes into "
                 "the run."
@@ -270,13 +282,13 @@ def check_config(configs: Any) -> dict[str, bool]:
     # half-finished switch-off: the data side was disabled and the model side
     # forgotten, which spends parameters and reads as a null result.
     if epitope and blanking:
-        if not bool(_get(configs, "data", "design", "specify_binding_sites",
+        if not bool(design.shared("specify_binding_sites",
                          default=True)):
             logger.warning(
                 "design_epitope_channel.enable is True but "
                 "data.design.specify_binding_sites is False, so no mark is "
                 "ever computed and the channel is inert.")
-        elif float(_get(configs, "data", "design", "specify_none",
+        elif float(design.shared("specify_none",
                         default=0.7)) >= 1.0:
             logger.warning(
                 "design_epitope_channel.enable is True but "
@@ -325,14 +337,15 @@ def check_config(configs: Any) -> dict[str, bool]:
     # A schedule that is not a distribution. numpy's `choice` would raise
     # "probabilities do not sum to 1" deep inside the first dataloader
     # worker, which surfaces as an opaque worker crash minutes into a run.
-    if bool(_get(configs, "data", "design", "enable", default=False)):
+    design2 = DesignConfig.from_configs(configs, validate=False)
+    if design2.enabled:
         from mol.design.epitope_channel import resolve_probs
 
         names = ("specify_binding", "specify_not_binding",
                  "specify_binding_not_binding", "specify_none")
-        probs = {n: float(_get(configs, "data", "design", n))
+        probs = {n: float(design2.shared(n))
                  for n in names
-                 if _get(configs, "data", "design", n) is not None}
+                 if design2.shared(n) is not None}
         if probs:
             try:
                 resolve_probs(probs)

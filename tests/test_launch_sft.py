@@ -715,7 +715,8 @@ class TestSubmitCommandCapture:
 
     ARGV = [
         "--target", "ray", "--name", "demo", "--num-workers", "1",
-        "--set", "lr=3e-4", "--set", "data.design.loop_design=1.0",
+        "--set", "lr=3e-4",
+        "--set", "data.design.task_mode.abselector.loop_design=1.0",
     ]
 
     def test_it_injects_the_xid_so_a_replay_lands_on_the_same_run(self):
@@ -751,7 +752,8 @@ class TestSubmitCommandCapture:
         assert reparsed.xid == "00000415"
         assert reparsed.name == "demo"
         assert "lr=3e-4" in reparsed.set
-        assert "data.design.loop_design=1.0" in reparsed.set
+        assert ("data.design.task_mode.abselector.loop_design=1.0"
+                in reparsed.set)
 
     def test_a_value_containing_whitespace_survives_quoting(self):
         # shlex.quote, not " ".join. An unquoted value with a space would
@@ -1037,15 +1039,19 @@ class TestGeneratePinsAreAnnouncedAtSubmit:
     evidence is a worker log line nobody reads until the numbers look odd.
     """
 
-    BASE = {"data.design.task_mode": "generate", "load_strict": False}
+    # Both enables, because the shipped default turns `abselector` on and
+    # two enabled modes are refused rather than resolved by precedence.
+    BASE = {"data.design.task_mode.generate.enable": "true",
+            "data.design.task_mode.abselector.enable": "false",
+            "load_strict": False}
 
     def test_it_names_the_shares_it_will_ignore(self, caplog):
         import logging
 
         with caplog.at_level(logging.WARNING):
             sft.check_design_consistency(
-                {**self.BASE, "data.design.loop_design": 1.0,
-                 "data.design.loop_fold": 0.3})
+                {**self.BASE, "data.design.task_mode.abselector.loop_design": 1.0,
+                 "data.design.task_mode.abselector.loop_fold": 0.3})
         # `getMessage()`, not `r.message % r.args`: caplog's handler has
         # already formatted `r.message`, so re-applying the args raises
         # "not all arguments converted" for any record whose args are a
@@ -1063,8 +1069,8 @@ class TestGeneratePinsAreAnnouncedAtSubmit:
 
         with caplog.at_level(logging.WARNING):
             sft.check_design_consistency(
-                {**self.BASE, "data.design.loop_design": 0.0,
-                 "data.design.loop_fold": 0.0})
+                {**self.BASE, "data.design.task_mode.abselector.loop_design": 0.0,
+                 "data.design.task_mode.abselector.loop_fold": 0.0})
         # `getMessage()`, not `r.message % r.args`: caplog's handler has
         # already formatted `r.message`, so re-applying the args raises
         # "not all arguments converted" for any record whose args are a
@@ -1078,15 +1084,16 @@ class TestGeneratePinsAreAnnouncedAtSubmit:
 
         with caplog.at_level(logging.WARNING):
             sft.check_design_consistency(
-                {"data.design.task_mode": "abselector", "load_strict": False,
-                 "data.design.loop_design": 1.0})
+                {"data.design.task_mode.abselector.enable": True,
+                 "load_strict": False,
+                 "data.design.task_mode.abselector.loop_design": 1.0})
         assert not [r for r in caplog.records if "pins" in r.message]
 
     def test_it_does_not_raise(self):
         # A warning, not a refusal: the combination is now well-defined, it
         # just is not what the flags literally say.
         sft.check_design_consistency(
-            {**self.BASE, "data.design.loop_design": 1.0})
+            {**self.BASE, "data.design.task_mode.abselector.loop_design": 1.0})
 
 
 class TestTheCropMixPinIsAnnouncedAtSubmit:
@@ -1113,21 +1120,27 @@ class TestTheCropMixPinIsAnnouncedAtSubmit:
         return caplog.text
 
     def test_generate_announces_it(self, caplog):
-        text = self._warnings(caplog, **{"data.design.task_mode": "generate"})
+        text = self._warnings(
+            caplog, **{"data.design.task_mode.generate.enable": "true",
+                       "data.design.task_mode.abselector.enable": "false"})
         assert "crop_spatial_only" in text
 
     def test_abselector_says_nothing(self, caplog):
-        text = self._warnings(caplog, **{"data.design.task_mode": "abselector"})
+        text = self._warnings(
+            caplog, **{"data.design.task_mode.abselector.enable": "true"})
         assert "crop_spatial_only" not in text
 
     def test_nothing_is_said_when_it_was_already_off(self, caplog):
-        text = self._warnings(caplog, **{"data.design.task_mode": "generate",
+        text = self._warnings(caplog, **{"data.design.task_mode.generate.enable": "true",
+                                         "data.design.task_mode.abselector.enable": "false",
                                          "data.design.crop_spatial_only": "false"})
         assert "crop_spatial_only" not in text
 
     def test_it_does_not_block_the_submit(self, caplog):
         """A pin is not a misconfiguration: it must warn and let the job go."""
-        self._warnings(caplog, **{"data.design.task_mode": "generate"})
+        self._warnings(caplog,
+                       **{"data.design.task_mode.generate.enable": "true",
+                          "data.design.task_mode.abselector.enable": "false"})
 
 
 # --------------------------------------------------------------------------

@@ -328,7 +328,7 @@ class TestPreflightFvTrim(unittest.TestCase):
     # `--load_strict false` because `design_mask_channel` is on by default
     # and adds keys the released checkpoint lacks. These tests are about the
     # Fv trim, so they opt out the way a real design run does.
-    ON = ("--data.design.enable true --data.design.crop_to_fv true "
+    ON = ("--data.design.enable true --data.design.task_mode.abselector.crop_to_fv true "
           "--load_strict false ")
 
     def test_crop_to_fv_without_a_spans_path_is_refused(self):
@@ -342,7 +342,7 @@ class TestPreflightFvTrim(unittest.TestCase):
         dataloader worker crash minutes in."""
         from mol.design import DesignConfigError, check_config
         with self.assertRaises(DesignConfigError) as caught:
-            check_config(build(self.ON + "--data.design.fv_spans_path /nope.parquet"))
+            check_config(build(self.ON + "--data.design.task_mode.abselector.fv_spans_path /nope.parquet"))
         self.assertIn("does not exist", str(caught.exception))
 
     def test_a_real_spans_path_passes(self):
@@ -350,12 +350,12 @@ class TestPreflightFvTrim(unittest.TestCase):
         from mol.design import check_config
         with tempfile.NamedTemporaryFile(suffix=".parquet") as handle:
             check_config(build(self.ON
-                               + f"--data.design.fv_spans_path {handle.name}"))
+                               + f"--data.design.task_mode.abselector.fv_spans_path {handle.name}"))
 
     def test_turning_the_trim_off_passes(self):
         from mol.design import check_config
         check_config(build("--data.design.enable true --load_strict false "
-                           "--data.design.crop_to_fv false"))
+                           "--data.design.task_mode.abselector.crop_to_fv false"))
 
     def test_the_guard_is_silent_when_blanking_is_off(self):
         """A plain folding run has no blanker, so the trim guard must not
@@ -368,7 +368,7 @@ class TestPreflightFvTrim(unittest.TestCase):
         """
         from mol.design import check_config
         check_config(build("--design_mask_channel.enable false "
-                           "--data.design.crop_to_fv true"))
+                           "--data.design.task_mode.abselector.crop_to_fv true"))
 
 
 class TestPreflightLoRA(unittest.TestCase):

@@ -32,10 +32,17 @@ import numpy as np
 
 from mol.data.constants import STD_RESIDUES
 from mol.design.cdr import as_int
+# One home for selection: constants, the designable pool, the composition
+# key and the shape classes. Only what THIS module uses is imported --
+# `mol.design.shapes` is the place to import a shape from.
+from mol.design.config import DesignConfig
+from mol.design.shapes import (
+    INTERFACE_CUTOFF, MIN_OWN_CONTEXT, CdrLoops, SingleSpan, build_shapes,
+    composition, designable as _designable,
+)
 
 __all__ = ["DesignTask", "AbselectorTask", "GenerateTask", "task_for",
-           "TASK_MODES", "INTERFACE_CUTOFF", "SPAN_CONTEXT_MARGIN",
-           "MIN_OWN_CONTEXT"]
+           "TASK_MODES", "SPAN_CONTEXT_MARGIN"]
 
 #: The modes `data.design.task_mode` accepts.
 TASK_MODES: tuple[str, ...] = ("abselector", "generate")
@@ -60,29 +67,8 @@ TASK_MODES: tuple[str, ...] = ("abselector", "generate")
 #: the same order without crowding out the rest of a 256-token crop.
 SPAN_CONTEXT_MARGIN: int = 32
 
-#: The own-chain context a designed span must arrive with, in residues.
-#:
-#: `SPAN_CONTEXT_MARGIN` banks this context and the cropper is forbidden to
-#: evict a banked token, so a span that lands short of it was NEVER given
-#: the context -- it did not lose it. That happens when the span eats its
-#: own chain: a segment qualifies on `span_min` (5) alone, and the length
-#: draw was capped only by `min(span_max, len(residues))`, so a 29-residue
-#: chain could give 18 residues to the span and keep 11. xid 467 logged
-#: exactly that, 3 times in 600 samples.
-#:
-#: 20 for the same reason `audit.STRANDED_CONTEXT` is 20 -- roughly two
-#: turns of helix either side, below which there is not enough local
-#: structure to place the span at all. The audit imports this one, so the
-#: alarm and the guarantee cannot drift apart.
-MIN_OWN_CONTEXT: int = 20
 
 
-#: How close two chains must come for the residue to count as "at an
-#: interface". 5 A is the contact cutoff the epitope marks already use
-#: (`binding_atom_cutoff`), and using the same number here means "at an
-#: interface" and "marked as a binding site" cannot disagree about the same
-#: pair of residues.
-INTERFACE_CUTOFF = 5.0
 
 
 def _interface_residues(
@@ -137,6 +123,8 @@ def _interface_residues(
             coord[mine], cutoff, return_length=True)
         touching.update(keys[mine][np.asarray(hits) > 0].tolist())
     return touching
+
+
 
 
 def _design_span(
@@ -207,53 +195,7 @@ def _design_span(
     disordered peptide rather than a reason to force a shorter span.
     """
     categories = atom_array.get_annotation_categories()
-    pool = np.asarray(eligible, dtype=bool).copy()
-    if "mol_type" in categories:
-        pool &= np.asarray(atom_array.mol_type).astype(str) == "protein"
-    # STANDARD RESIDUES ONLY, and `mol_type == "protein"` does NOT imply it.
-    # A modified amino acid -- MLY (methylated LYS), KCX (carbamylated LYS),
-    # SEP (phosphoserine), ORN, PHI, SAR, CSO ... -- is protein, is resolved,
-    # and is tokenised ONE TOKEN PER ATOM precisely because it is not on the
-    # standard list. Two things then go wrong at once:
-    #
-    #   * the codebook has 20 codewords and the residue matches none of them,
-    #     so `build_gather` drops it into `plan.undesignable` and the model is
-    #     asked to recover an identity that is not in the answer set;
-    #   * `blank_sample` moves the distogram representative onto the residue's
-    #     CA, which is right for ONE token and leaves every OTHER atom-token of
-    #     that residue with no representative at all. The confidence head then
-    #     gets fewer representatives than tokens and dies with a shape error
-    #     (`confidence.py:224`, "size of tensor a (384) must match b (378)").
-    #
-    # xid 449 hit this on ~2% of protenix samples, crashed at the same step
-    # every restart, and burned a day making no progress. `design_train` never
-    # showed it because CDR residues are canonical.
-    pool &= np.isin(np.asarray(atom_array.res_name).astype(str),
-                    list(STD_RESIDUES))
-
-    chains = np.asarray(atom_array.chain_id).astype(str)
-    seq_ids = as_int(atom_array.label_seq_id)
-    # `as_int` yields -1 for a blank `label_seq_id` -- waters, ligands and
-    # assembly-generated atoms. Without this every one of them would key to
-    # "<chain>:-1" and collapse into a single enormous pseudo-residue.
-    pool &= seq_ids >= 0
-    # Residue identity keyed the same way the CDR path keys it, so the two
-    # agree on what "a residue" is.
-    keys = np.array([f"{c}:{s_}" for c, s_ in zip(chains, seq_ids)], dtype=object)
-
-    # RESOLVED IS A PROPERTY OF THE RESIDUE, NOT OF THE ATOM.
-    # Testing `is_resolved` per atom would leave a partially-resolved residue
-    # partly erased: `build_gather` reads `is_design` off the residue's FIRST
-    # atom while `design_mask` is read off its CENTRE atom, so when the two
-    # disagree `n_design_atoms != n_tokens * N_SLOTS` and `codebook_recovery`
-    # returns {} -- dropping the readout for the whole step rather than for
-    # the one bad residue. Measured at 8.7% of spans on `design_demo`, and a
-    # general-PDB corpus carries far more disorder than that.
-    if "is_resolved" in categories:
-        resolved = np.asarray(atom_array.is_resolved).astype(bool)
-        broken = set(keys[~resolved].tolist())
-        if broken:
-            pool &= ~np.isin(keys, list(broken))
+    pool, chains, seq_ids, keys = _designable(atom_array, eligible)
     if not pool.any():
         return np.zeros(len(pool), dtype=bool), "no designable protein residue"
 
@@ -423,11 +365,17 @@ class DesignTask:
 
     def region(self, rng, atom_array, keep, mode, window, in_antibody,
                groups) -> tuple[np.ndarray, list[str]]:
-        """What this sample designs, as an ATOM mask, plus notes."""
-        region = np.zeros(len(keep), dtype=bool)
+        """What this sample designs, as an ATOM mask, plus notes.
+
+        The CDR branch goes through `CdrLoops` so there is ONE definition
+        of "the designed CDR windows" -- see `AbselectorTask.cdr_shape`.
+        """
         if mode == "loop_design" and window:
-            region = in_antibody & np.isin(groups, list(window))
-        return region, []
+            region, _note = CdrLoops(weight=1.0).select(
+                rng, atom_array, keep, in_antibody=in_antibody,
+                groups=groups, window=window)
+            return region, []
+        return np.zeros(len(keep), dtype=bool), []
 
     def crop_masks(self, design, chains, centres, atom_array, has_antibody,
                    instances, chosen, groups):
@@ -459,6 +407,24 @@ class AbselectorTask(DesignTask):
 
     name = "abselector"
 
+    #: The CDR selection, as a shape. `abselector` and `generate` now
+    #: describe what they design in ONE vocabulary: this mode has a single
+    #: shape that reads the CDR annotation, and `generate` has four that
+    #: choose a region themselves. Before this the CDR branch was an
+    #: `if mode == "loop_design"` inside `region`, which is why "what can
+    #: this mode design" had two different answers depending on which
+    #: function you read.
+    cdr_shape = CdrLoops(weight=1.0)
+
+    def region(self, rng, atom_array, keep, mode, window, in_antibody,
+               groups) -> tuple[np.ndarray, list[str]]:
+        if mode != "loop_design" or not window:
+            return np.zeros(len(keep), dtype=bool), []
+        region, note = self.cdr_shape.select(
+            rng, atom_array, keep, in_antibody=in_antibody, groups=groups,
+            window=window)
+        return region, [note]
+
 
 class GenerateTask(DesignTask):
     """`generate` -- a contiguous span of one chain, on any corpus.
@@ -483,12 +449,25 @@ class GenerateTask(DesignTask):
 
     def __init__(self, design_rate: float = 0.3, span_min: int = 5,
                  span_max: int = 30, interface_bias: float = 0.0,
-                 interface_cutoff: float = INTERFACE_CUTOFF) -> None:
+                 interface_cutoff: float = INTERFACE_CUTOFF,
+                 shapes: Optional[list] = None):
         self.design_rate = float(design_rate)
         self.span_min = int(span_min)
         self.span_max = int(span_max)
         self.interface_bias = float(interface_bias)
         self.interface_cutoff = float(interface_cutoff)
+        # SHAPE OBJECTS, not a weight vector. Each owns its knobs and its
+        # feasibility, so adding a shape touches one class and one config
+        # entry rather than a constructor, a table and a string switch.
+        if shapes is None:
+            shapes = build_shapes({})
+        self.shapes = list(shapes)
+
+    @property
+    def shape_weights(self) -> dict:
+        """Normalised weights by shape name, for logs and tests."""
+        total = sum(s.weight for s in self.shapes) or 1.0
+        return {s.name: s.weight / total for s in self.shapes}
 
     def schedule_shares(self) -> Optional[dict]:
         return {"full_fold": 1.0, "loop_fold": 0.0, "loop_design": 0.0}
@@ -542,10 +521,41 @@ class GenerateTask(DesignTask):
             return region, notes
         if rng.random() >= self.design_rate:
             return region, notes
-        region, note = _design_span(rng, atom_array, keep, self.span_min,
-                                    self.span_max, self.interface_bias,
-                                    self.interface_cutoff)
-        return region, notes + [note]
+        # WHICH SHAPE. One draw, always taken, so the RNG stream does not
+        # depend on which shape wins or on whether it can be realised.
+        #
+        # NOTE: this draw is NEW. A run from before it consumed one fewer
+        # number per designing sample, so replaying an older xid against
+        # this code gives different spans. The runs are not bit-comparable
+        # across this change; the task distribution is.
+        # KEYED ON COMPOSITION, and each shape decides its own
+        # feasibility. The weights are renormalised over the shapes this
+        # structure can realise, so a monomer spends none of its draws on
+        # `chain`, which could only ever fall back.
+        comp = composition(atom_array)
+        usable = [sh for sh in self.shapes if sh.feasible(comp) and sh.weight > 0]
+        if not usable:
+            # Weighted off entirely, or a composition nothing fits: a
+            # single span is always legal.
+            usable = [SingleSpan(weight=1.0, span_min=self.span_min,
+                                 span_max=self.span_max,
+                                 interface_bias=self.interface_bias,
+                                 interface_cutoff=self.interface_cutoff)]
+        w = np.array([sh.weight for sh in usable], dtype=float)
+        w /= w.sum()
+        shape = usable[int(np.argmax(rng.random() < np.cumsum(w)))]
+        region, note = shape.select(rng, atom_array, keep)
+
+        # A shape this structure cannot realise falls back to a single
+        # span rather than designing nothing: without it those samples
+        # silently become plain folding and the realised design rate sits
+        # below the configured one.
+        if not region.any() and shape.name != "single":
+            region, fb = _design_span(rng, atom_array, keep, self.span_min,
+                                      self.span_max, self.interface_bias,
+                                      self.interface_cutoff)
+            note = f"{note} -> fell back to span: {fb}"
+        return region, notes + [f"composition={comp}", f"shape={shape.name}", note]
 
     def crop_masks(self, design, chains, centres, atom_array, has_antibody,
                    instances, chosen, groups):
@@ -584,22 +594,33 @@ class GenerateTask(DesignTask):
 TASKS = {"abselector": AbselectorTask, "generate": GenerateTask}
 
 
-def task_for(design_configs: Optional[Mapping[str, Any]]) -> DesignTask:
+def task_for(design_configs: Any) -> DesignTask:
     """The task a design config asks for, knobs already bound.
 
-    Reads `task_mode` once, here, so nowhere else has to.
+    Takes a `DesignConfig`, or anything it can be built from. Which mode
+    is active is resolved THERE, once, so this function does not repeat
+    the "which of these sub-blocks is enabled" question that every other
+    call site used to ask for itself.
     """
-    cfg = dict(design_configs or {})
-    mode = str(cfg.get("task_mode", "abselector") or "abselector")
+    design = (design_configs if isinstance(design_configs, DesignConfig)
+              else DesignConfig(design_configs))
+    mode = design.mode
+    if mode is None:
+        # Design is OFF -- `DesignConfig.validate` refuses design-on with no
+        # mode, so that is the only way to get here. A task object is still
+        # wanted by callers that ask one what it pins; the CDR task is inert
+        # on a sample that has no CDR table, so it is the harmless answer.
+        return AbselectorTask()
     if mode not in TASKS:
         raise ValueError(
-            f"data.design.task_mode is {mode!r}; choose one of "
+            f"data.design.task_mode has {mode!r} enabled; known modes are "
             f"{sorted(TASKS)}")
     if mode == "generate":
         return GenerateTask(
-            design_rate=float(cfg.get("full_fold_design_rate", 0.3)),
-            span_min=int(cfg.get("full_fold_span_min", 5)),
-            span_max=int(cfg.get("full_fold_span_max", 30)),
-            interface_bias=float(cfg.get("interface_bias", 0.0)),
+            design_rate=float(design.active("design_rate", 0.3)),
+            span_min=int(design.active("span_min", 5)),
+            span_max=int(design.active("span_max", 30)),
+            interface_bias=float(design.active("interface_bias", 0.0)),
+            shapes=build_shapes(design),
         )
     return AbselectorTask()

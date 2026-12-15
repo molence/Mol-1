@@ -160,16 +160,37 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
     # reports. A second copy of the pin values here is how they drift.
     from mol.design.task import task_for
 
-    task = task_for({"task_mode": flags.get("data.design.task_mode",
-                                            "abselector")})
+    # Flags are flat dotted paths; the config they set is nested. Rebuild
+    # the shape `task_for` expects rather than teaching it a second one.
+    #
+    # An OMITTED mode flag means "whatever the spec ships", exactly as for
+    # the booleans above -- read it from `mol/config/data.py` rather than
+    # assuming off, or this preflight disagrees with the run it is checking
+    # about which task that run trains.
+    from mol.config.data import data_configs
+
+    _shipped = (data_configs.get("design", {}) or {}).get("task_mode", {}) or {}
+
+    def _on(mode: str) -> bool:
+        key = f"data.design.task_mode.{mode}.enable"
+        if key not in flags:
+            return bool((_shipped.get(mode) or {}).get("enable", False))
+        return str(flags[key]).lower() in ("true", "1", "yes")
+
+    task = task_for({
+        "enable": True,
+        "task_mode": {m: {"enable": _on(m)} for m in ("abselector", "generate")},
+    })
     if task.schedule_shares() is not None:
-        pinned = {k: flags[k] for k in ("data.design.loop_fold",
-                                        "data.design.loop_design")
+        pinned = {k: flags[k]
+                  for k in ("data.design.task_mode.abselector.loop_fold",
+                            "data.design.task_mode.abselector.loop_design")
                   if k in flags and float(flags[k] or 0.0)}
         if pinned:
             logger.warning(
-                "data.design.task_mode='generate' pins "
-                "data.design.full_fold=1.0, so %s will be ignored. The "
+                "data.design.task_mode.generate pins "
+                "data.design.task_mode.abselector.full_fold=1.0, so %s "
+                "will be ignored. The "
                 "generate path designs a random span and never a CDR "
                 "window; use task_mode='abselector' for the CDR tasks.",
                 pinned)
@@ -179,7 +200,7 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
         if str(flags.get("data.design.crop_spatial_only", "true")
                ).lower() not in ("false", "0"):
             logger.warning(
-                "data.design.task_mode='generate' pins "
+                "data.design.task_mode.generate pins "
                 "data.design.crop_spatial_only=False, so the crop method "
                 "mix is base Mol-1's. The flag bars ContiguousCropping "
                 "outright, which is too blunt here: a generate task mask is "
@@ -190,7 +211,7 @@ def check_design_consistency(flags: dict[str, Any]) -> None:
         mode = str(flags.get("data.design.crop_mode", "paratope"))
         if task.crop_mode(mode) != mode:
             logger.warning(
-                "data.design.task_mode='generate' pins "
+                "data.design.task_mode.generate pins "
                 "data.design.crop_mode='span' (config says %r). "
                 "paratope/epitope name parts of a Fab. The epitope marks in "
                 "particular are scattered contact residues on the partner "
