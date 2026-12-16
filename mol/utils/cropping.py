@@ -980,8 +980,15 @@ class CropData(object):
                 task_token_mask=self.task_token_mask,
                 token_indices_in_ref=token_indices_in_ref,
                 centre_token_mask=centre_token_mask,
-                centre_coords=self.atom_array.coord[
-                    self.token_array.get_annotation("centre_atom_index")],
+                # Only when a paratope was actually named. Gathering the
+                # centre atom of every token is a full fancy-index of the
+                # atom array per sample, and `get_spatial_crop_index`
+                # ignores it unless `centre_token_mask` is set -- a stock
+                # folding crop should not pay for it.
+                centre_coords=(
+                    self.atom_array.coord[
+                        self.token_array.get_annotation("centre_atom_index")]
+                    if centre_token_mask is not None else None),
                 generator=self.generator,
             )
         # BEFORE the guarantee below, so a subclass that narrows the

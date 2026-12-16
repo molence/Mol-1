@@ -615,10 +615,23 @@ class Mol(nn.Module):
                 "resolved": _cat(pred_dicts, "resolved"),
             }
             # This dict is an explicit allow-list, so anything not named
-            # here is dropped. The sequence logits are identical across
-            # seeds -- the head reads the trunk, which the per-seed
-            # diffusion sampling does not touch -- so take the first rather
-            # than concatenating N copies of the same tensor.
+            # here is dropped.
+            #
+            # CURRENTLY UNREACHABLE, and the reason is worth stating rather
+            # than leaving as a line that looks live. The head moved into
+            # the diffusion decoder (2026-12-08), so logits now arrive by
+            # the `aux_out` side channel -- which only
+            # `sample_diffusion_training` threads. The inference sampler
+            # does not, so `main_inference_loop` never writes LOGITS_KEY
+            # and this branch never fires. See the note in
+            # `main_inference_loop`.
+            #
+            # Taking `pred_dicts[0]` was correct while the head read the
+            # trunk (one answer for every seed). It would NOT be once the
+            # side channel is threaded through inference: the head reads
+            # the denoiser's per-sample activations, so each seed has its
+            # own logits and this would silently drop N-1 of them. Cat on
+            # the sample dim when wiring that up.
             if LOGITS_KEY in pred_dicts[0]:
                 all_pred_dict[LOGITS_KEY] = pred_dicts[0][LOGITS_KEY]
 
@@ -706,21 +719,26 @@ class Mol(nn.Module):
             mc_dropout=mc_dropout,
         )
 
-        # For SFT: the same head call `main_train_loop` makes, on the same
-        # input (`s`, never the coordinates).
+        # KNOWN GAP, for the SEQUENCE-HEAD mechanism only. This used to
+        # call the head on `s` here, mirroring `main_train_loop`. The head
+        # has since moved into the diffusion decoder, and its logits leave
+        # by the `aux_out` side channel -- which only
+        # `sample_diffusion_training` threads, not the inference sampler
+        # `self.sample_diffusion` used below. So on this path LOGITS_KEY is
+        # never written, `MolLoss` (which registers the sequence term on
+        # `LOGITS_KEY in pred_dict`) never fires, and an eval reports
+        # folding metrics and no design ones.
         #
-        # Without it `design_sequence_loss` and CDR recovery exist ONLY on
-        # the training path: `forward(mode="eval")` routes here, `MolLoss`
-        # registers the sequence term on `LOGITS_KEY in pred_dict`, and the
-        # key was never set -- so an eval set prepared specifically to give
-        # held-out design numbers would silently report folding metrics and
-        # nothing else. `design_eval` was built for exactly that number.
+        # The CODEBOOK mechanism is unaffected: it decodes recovery from
+        # the sampled coordinates via `maybe_codebook_recovery` below, and
+        # `maybe_design_rmsd` runs on both mechanisms after the
+        # permutation. It is the head's cross-entropy and recovery that
+        # `design_eval` cannot currently report.
         #
-        # Under `torch.no_grad` at eval, so this costs one Linear over the
-        # trunk representation and changes no gradient. It is emitted
-        # unconditionally when the head exists, including for samples that
-        # design nothing, because `sequence_loss` folds an empty mask into
-        # a clean 0.0 rather than a NaN.
+        # Closing it means giving `sample_diffusion` an `aux_out` of its
+        # own and concatenating per-seed logits (see the note at the
+        # `all_pred_dict` allow-list above) -- not restoring a trunk read,
+        # which would measure a different head from the one being trained.
         keys_to_delete = []
         for key in input_feature_dict.keys():
             if "template_" in key or key in [
@@ -962,13 +980,14 @@ class Mol(nn.Module):
         log_dict = {}
         pred_dict = {}
 
-        # For SFT: name the blanked residues. Reads the trunk representation
-        # `s` only -- never the coordinates -- so the identity objective can
-        # shape the trunk but has no gradient path into the diffusion module.
-        # Emitted unconditionally when the head exists, including on batches
-        # that design nothing: `sequence_loss` turns those into a
-        # graph-connected zero, which is what keeps DDP's hooks firing with
-        # find_unused_parameters=False.
+        # For SFT: the design head is NOT called here any more. It moved
+        # into the diffusion decoder (2026-12-08) so its cross-entropy
+        # backprops into the denoiser, and its logits reach `pred_dict`
+        # further down, out of `sample_diffusion_training`'s `aux_out`.
+        # They are emitted unconditionally when the head exists, including
+        # on batches that design nothing: `sequence_loss` turns those into
+        # a graph-connected zero, which is what keeps DDP's hooks firing
+        # with find_unused_parameters=False.
         cache = dict()
         if self.enable_diffusion_shared_vars_cache:
             cache["pair_z"] = autocasting_disable_decorator(

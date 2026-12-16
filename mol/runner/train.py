@@ -23,6 +23,7 @@ import datetime
 import hashlib
 import logging
 import os
+import re
 from contextlib import nullcontext
 from typing import Any, Dict, Mapping, Optional, Tuple
 
@@ -838,13 +839,6 @@ class MolTrainer(object):
         for test_name, test_dl in self.test_dls.items():
             self.print(f"Testing on {test_name}")
             evaluated_pids = []
-            #: One row per STRUCTURE, written beside the run as a CSV.
-            #: The aggregate hides the distribution: a mean lDDT that moves
-            #: 0.65 -> 0.63 between two checkpoints is the same number
-            #: whether every structure slipped a little or four collapsed
-            #: and the rest improved. Those are different regressions and
-            #: only one of them is a folding problem.
-            per_structure: list[dict] = []
             total_batch_num = len(test_dl)
             for index, batch in enumerate(tqdm(test_dl)):
                 batch = to_device(batch, self.device)
@@ -899,8 +893,13 @@ class MolTrainer(object):
                 #
                 # `mol.py` strips the msa features during forward but not
                 # these counters -- they are not in its delete list.
+                #
+                # The SAME list `log_msa_mask_stats` uses on the training
+                # side, `context_ablated` included: a counter that exists
+                # for train and not for eval cannot answer "did the eval
+                # see the same ablation the training did".
                 for stat in ("msa_masked_designed", "msa_masked_random",
-                             "template_masked_designed"):
+                             "template_masked_designed", "context_ablated"):
                     hidden = batch.get("input_feature_dict", {}).get(stat)
                     if hidden is not None:
                         simple_metrics[stat] = float(hidden.reshape(-1)[0])
@@ -908,17 +907,7 @@ class MolTrainer(object):
                 # Update metric aggregator. `to_host` for the same reason as
                 # the training path: one transfer rather than one `.item()`
                 # per key, and an eval set carries the same ~90 keys.
-                host_metrics = to_host(simple_metrics)
-                # EVERY metric, not the wandb subset. `EVAL_METRIC_KEEP`
-                # exists to keep 51 per-residue counters out of a panel
-                # list; a CSV has no such problem and the whole point of
-                # this file is that nothing is lost.
-                per_structure.append({
-                    "pdb_id": pid[0] if isinstance(pid, (list, tuple)) else pid,
-                    **{k: float(v) for k, v in host_metrics.items()
-                       if isinstance(v, (int, float))},
-                })
-                for key, value in host_metrics.items():
+                for key, value in to_host(simple_metrics).items():
                     # Same shortening on the eval side, so a reader can put
                     # `design/recovery` next to `eval/recovery` and see one
                     # quantity rather than two spellings of it.
@@ -941,7 +930,6 @@ class MolTrainer(object):
 
             metrics = simple_metric_wrapper.calc()
             self.print(f"Step {self.step}, eval {test_name}: {metrics}")
-            self._write_per_structure_csv(test_name, ema_suffix, per_structure)
             if self.configs.use_wandb and DIST_WRAPPER.rank == 0:
                 self._log_eval_metrics(metrics)
 
@@ -969,80 +957,40 @@ class MolTrainer(object):
         "lddt", "rmsd_", "smooth_lddt_loss", "bond_loss",
     )
 
+    #: What `_evaluate` puts in front of an EMA copy's metric NAME, e.g.
+    #: `ema0.999_`. It names which model was scored, not which quantity, so
+    #: it is peeled off before the prefix test below.
+    _EMA_NAME_PREFIX = re.compile(r"^ema[0-9.]+_")
+
     @classmethod
     def _keep_eval_metric(cls, key: str) -> bool:
-        """Is `key` a folding KPI? Matched after the namespace segment,
-        so `eval/rmsd_context.avg` and `eval_ema/rmsd_context.avg` both
-        answer the same way."""
-        body = key.split("/", 1)[1] if "/" in key else key
-        return body.startswith(cls.EVAL_METRIC_KEEP)
+        """Is `key` a folding KPI?
 
-    #: Where per-structure eval CSVs go, under the run directory.
-    EVAL_CSV_DIRNAME = "refold"
+        A key arrives as `<namespace>/<name>`, and NEITHER part is purely
+        the quantity:
 
-    def _write_per_structure_csv(
-        self, test_name: str, ema_suffix: str, rows: list
-    ) -> None:
-        """One CSV per checkpoint: `<run_dir>/refold/<step>[_suffix].csv`.
+          * the namespace is `eval`, or `eval/<test_name>` when a run has
+            more than one test set (see `eval_namespace`);
+          * the name carries `ema<decay>_` for the EMA copy, because
+            `_evaluate` prefixes the name rather than the namespace.
 
-        WHY A FILE AND NOT MORE WANDB SERIES. The aggregate answers "is the
-        model worse"; it cannot answer "worse everywhere, or broken on four
-        structures". A mean lDDT of 0.65 -> 0.63 is the same number whether
-        every structure slipped a little or a handful collapsed, and only
-        one of those is a folding regression. Keeping the rows makes that
-        separable after the fact, without re-running a 90 s/structure eval.
-
-        Named by STEP because that is the checkpoint's identity -- the same
-        reason `refold_checkpoint.sh` reads the step off the filename. A
-        sidecar scoring checkpoint 2,000 writes `2000.csv` whatever order
-        the refolds ran in, so the directory is a time series by name
-        alone.
-
-        Rank 0 only: every rank evaluates a shard, and the aggregate is
-        already gathered by the metric wrapper. Writing from each rank
-        would interleave partial files under one name.
-
-        Never raises. This is telemetry attached to work that is already
-        done, and the same argument the wandb path makes.
+        Matching the body after one `/` therefore answered False for
+        `eval/ema0.999_lddt/...` and for `eval/<test>/lddt/...`, and
+        `_log_eval_metrics` turned an all-False filter into an early
+        return -- so a run with EMA (or with two test sets) logged no eval
+        metrics at all, and `eval_ema_only` logged nothing whatsoever.
+        Strip up to two leading segments, and the EMA prefix wherever it
+        lands, before testing.
         """
-        if DIST_WRAPPER.rank != 0 or not rows:
-            return
-        import csv as _csv
-
-        try:
-            out_dir = os.path.join(self.run_dir, self.EVAL_CSV_DIRNAME)
-            os.makedirs(out_dir, exist_ok=True)
-            # One file per (step, test set, ema copy). The step alone would
-            # collide when a run evaluates two test sets, and the ema copy
-            # is a different model.
-            parts = [str(self.step)]
-            if len(self.test_dls) > 1:
-                parts.append(test_name)
-            if ema_suffix:
-                parts.append(ema_suffix.strip("_"))
-            path = os.path.join(out_dir, "_".join(parts) + ".csv")
-
-            # Union of keys, because a structure that failed a readout is
-            # missing that column rather than carrying a zero -- and a zero
-            # lDDT and an absent one mean very different things.
-            fields = ["pdb_id", "step", "test_set"]
-            seen = set(fields)
-            for row in rows:
-                for k in row:
-                    if k not in seen:
-                        seen.add(k)
-                        fields.append(k)
-            with open(path, "w", newline="") as handle:
-                writer = _csv.DictWriter(handle, fieldnames=fields,
-                                         extrasaction="ignore")
-                writer.writeheader()
-                for row in rows:
-                    writer.writerow({"step": self.step,
-                                     "test_set": test_name, **row})
-            self.print(f"per-structure eval -> {path} ({len(rows)} rows)")
-        except Exception as e:  # noqa: BLE001
-            logging.warning("[eval-csv] write failed at step %s: %s",
-                            self.step, e)
+        body = key
+        while True:
+            if cls._EMA_NAME_PREFIX.sub("", body).startswith(
+                cls.EVAL_METRIC_KEEP
+            ):
+                return True
+            if "/" not in body or key.count("/") - body.count("/") >= 2:
+                return False
+            body = body.split("/", 1)[1]
 
     def _log_eval_metrics(self, metrics: dict) -> None:
         """Log one eval's FOLDING metrics, to the global step or a refold axis.
@@ -1349,10 +1297,18 @@ class MolTrainer(object):
         # through -- every rank steps, every loss is finite -- and is simply not
         # the run that was asked for. Checking once at the end costs a fraction
         # of a second and is the only point where the answer is still useful.
-        if self.use_ddp:
-            assert_replicas_agree(self.model)
-
-        self.shutdown()
+        #
+        # In a `finally`, so `shutdown()` runs on EVERY exit path, which is
+        # what its docstring promises. A raise out of the loop -- a crop
+        # guarantee, a CUDA OOM -- or a failed `assert_replicas_agree`
+        # otherwise skipped the wandb flush, which is precisely the
+        # xid 477/478/480 failure (`crashed`, zero rows) `shutdown` exists
+        # to prevent, and left the process group alive.
+        try:
+            if self.use_ddp:
+                assert_replicas_agree(self.model)
+        finally:
+            self.shutdown()
 
 
 def main() -> None:
@@ -1413,7 +1369,14 @@ def main() -> None:
     )
     print(f"Run Name: {configs.run_name}")
     trainer = MolTrainer(configs)
-    trainer.run()
+    # `finally`, because `shutdown()` is the wandb flush and the process
+    # group teardown, and a run that dies mid-loop is exactly the run whose
+    # last rows matter. `shutdown` is idempotent, so the clean path calling
+    # it inside `run()` is not a problem.
+    try:
+        trainer.run()
+    finally:
+        trainer.shutdown()
 
 
 if __name__ == "__main__":
