@@ -90,7 +90,7 @@ class TestEvalPathWiring(unittest.TestCase):
         """Without this the blanker never runs on the eval set and
         `design_sequence_loss` has nothing to grade."""
         kw = capture(build("--data.test_sets design_eval "
-                           "--data.design.enable true"))
+                           "--data.design.enable true --data.design.task_mode.abselector.enable true"))
         self.assertIsNotNone(kw["design_eval"].get("design"))
         self.assertTrue(kw["design_eval"]["design"]["enable"])
 
@@ -98,7 +98,7 @@ class TestEvalPathWiring(unittest.TestCase):
         """Every evaluation must ask the SAME questions, or the metric
         moves because the sample changed rather than the model."""
         kw = capture(build("--data.test_sets design_eval --seed 1234 "
-                           "--data.design.enable true"))
+                           "--data.design.enable true --data.design.task_mode.abselector.enable true"))
         self.assertEqual(kw["design_eval"]["seed"], 0)
         self.assertEqual(kw["weightedPDB_before210930_v20260101"]["seed"], 1234)
 
@@ -118,7 +118,7 @@ class TestEvalPathWiring(unittest.TestCase):
         with `--cdr_annotations` has it. So a design run that left
         `data.test_sets` at its stock value would die at dataset
         construction rather than evaluate as before."""
-        kw = capture(build("--data.design.enable true"))
+        kw = capture(build("--data.design.enable true --data.design.task_mode.abselector.enable true"))
         stock = kw["recentPDB_1536_sample384_0925"]
         self.assertIsNone(stock.get("design"))
         self.assertEqual(stock["cropping_configs"]["crop_size"], -1)

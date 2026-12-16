@@ -337,9 +337,28 @@ class DesignAudit:
         t.add("trimmed_residues", obs["trimmed_residues"])
         self._check_invariants(obs)
 
+    #: Flags that are NOT bugs -- a request the budget could not hold.
+    #: They are recorded and reported like any other flag, but they are
+    #: kept out of `design/violations` so that counter stays a bug signal.
+    #:
+    #: Measured reason this exists: xid 533 logged `design/violations: 490`,
+    #: of which 449 of 1000 samples were `banked_set_exceeds_the_crop` --
+    #: a crop-size decision, as its own flag message says. A real invariant
+    #: break would have been invisible underneath it.
+    BUDGET_FLAGS: frozenset[str] = frozenset({"banked_set_exceeds_the_crop"})
+
     def _flag(self, name: str, message: str) -> None:
         count, first = self.violations.get(name, (0, message))
         self.violations[name] = (count + 1, first)
+
+    def _counts(self) -> tuple[float, float]:
+        """``(violations, budget_flags)`` -- broken promises, then
+        promises the crop had no room to make."""
+        broken = sum(count for name, (count, _) in self.violations.items()
+                     if name not in self.BUDGET_FLAGS)
+        budget = sum(count for name, (count, _) in self.violations.items()
+                     if name in self.BUDGET_FLAGS)
+        return float(broken), float(budget)
 
     def _check_invariants(self, obs: Mapping[str, Any]) -> None:
         """Per-sample promises. One violation is a bug, not a fluctuation."""
@@ -606,8 +625,9 @@ class DesignAudit:
                     "binding_contacts", "binding_revealed_frac"):
             if self.tally.count(key):
                 out[f"{prefix}mean_{key}"] = self.tally.mean(key)
-        out[f"{prefix}violations"] = float(
-            sum(count for count, _ in self.violations.values()))
+        broken, budget = self._counts()
+        out[f"{prefix}violations"] = broken
+        out[f"{prefix}budget_flags"] = budget
         out[f"{prefix}inert_knobs"] = float(len(self.aggregate_violations()))
         return out
 
@@ -626,13 +646,26 @@ class DesignAudit:
                       "|---|---|---|"]
             parts += [f"| {k} | {v:.4g} | {self.tally.count(k)} |"
                       for k, v in means]
+        # Two tables, because the two mean different things to a reader:
+        # a broken invariant is a bug to chase, a budget flag is a crop-size
+        # decision to make. Mixing them is how 449 budget flags hid in a
+        # "490 violations" headline in xid 533.
+        broken = {n: v for n, v in self.violations.items()
+                  if n not in self.BUDGET_FLAGS}
+        budget = {n: v for n, v in self.violations.items()
+                  if n in self.BUDGET_FLAGS}
         parts += ["", "### invariants", ""]
-        if self.violations:
+        if broken:
             parts += ["| invariant | violations | example |", "|---|---|---|"]
             parts += [f"| {name} | {count} | {first} |"
-                      for name, (count, first) in sorted(self.violations.items())]
+                      for name, (count, first) in sorted(broken.items())]
         else:
             parts.append("All per-sample invariants held on every sample.")
+        if budget:
+            parts += ["", "### budget (not bugs -- the crop had no room)", "",
+                      "| flag | samples | example |", "|---|---|---|"]
+            parts += [f"| {name} | {count} | {first} |"
+                      for name, (count, first) in sorted(budget.items())]
         aggregate = self.aggregate_violations()
         parts += ["", "### knobs that are on and inert", ""]
         if aggregate:

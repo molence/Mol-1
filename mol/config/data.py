@@ -120,7 +120,7 @@ data_configs = {
                 # fallback: a run's recorded config shows which mode it
                 # trained. Turning `generate` on means turning this off --
                 # two enabled is refused, not resolved by precedence.
-                "enable": True,
+                "enable": False,
                 # Schedule over the three sample kinds; must sum to 1.
                 "full_fold": 0.2,
                 "loop_fold": 0.2,
@@ -144,21 +144,55 @@ data_configs = {
                 "span_max": 30,
                 # Chance the region must touch another chain. 1.0 = PPI only.
                 "interface_bias": 0.5,
+                # Largest share of a chain one sample may design. 1.0 = off.
+                # Below 1.0 leaves every chain some context, which the crop
+                # and the chain-permutation path both assume. See
+                # mol/design/shapes.py: DesignShape.cap_fraction.
+                "max_design_fraction": 1.0,
                 # `spatial`: a ball in 3-D, not a run of residue numbers.
                 # It changes BOTH span units -- span_min becomes a radius
                 # in ANGSTROM, span_max a cap on the RESIDUE COUNT.
                 # See mol/design/shapes.py: DesignShape.ball.
+                # The KEY IS A FREE NAME, `kind` picks the behaviour. Name
+                # the same kind twice to run both at their own weights --
+                # a spatial ball AND a sequence span in one mix.
+                # Kinds: single | interface | chain | scaffold.
                 "shape": {
-                    "single": {"weight": 0.3, "span_min": 10, "span_max": 25,
-                               "spatial": True},
-                    "multi": {"weight": 0.3, "span_min": 10, "span_max": 20,
-                              "n_min": 2, "n_max": 4, "spatial": True},
-                    "chain": {"weight": 0.4},
+                    # Spare slot, inert at weight 0. The config schema is
+                    # CLOSED -- `--set` rejects a key absent from these
+                    # defaults -- so a run that wants a second masker from
+                    # the CLI needs a slot declared here to fill.
+                    "single_seq": {"kind": "single", "weight": 0.3,
+                              "span_min": 5.0, "span_max": 30,
+                              "spatial": False, "multi_chain": False,
+                              "noise_std": 1.0},
+                    "single_spatial": {"kind": "single", "weight": 0.0,
+                              "span_min": 5.0, "span_max": 30,
+                              "spatial": True, "multi_chain": False,
+                              "noise_std": 1.0},
+                    # One side of a protein-protein interface, ranked by
+                    # distance to the other side. Needs two protein chains.
+                    # noise_std jitters that ranking. No span knobs: the
+                    # size is a uniform draw, as in boltzgen.
+                    # `window`: each ranked residue drags in its sequence
+                    # neighbours, so the region is runs not scatter.
+                    # 8 is mid-range of boltzgen's 2-18. See
+                    # mol/design/shapes.py: DesignShape.dilate.
+                    "interface": {"kind": "interface", "weight": 0.3,
+                                  "noise_std": 1.0, "window": 8},
+                    "chain": {"kind": "chain", "weight": 0.4},
+                    # The protein surface around a LIGAND or NUCLEIC acid.
+                    # 0.0 = off; boltzgen weights it 0.2 on 1prot_>0nonprot.
+                    # 73% of protenix is protein + something non-protein.
+                    "nonprot_interface": {"kind": "nonprot_interface",
+                                          "weight": 0.0, "noise_std": 1.0,
+                                          "window": 8},
                     # Keep a motif, design the rest of its chain. 0 = off.
                     # Here the ball is the KEPT motif, so interface_bias
                     # scaffolds a binding site rather than designing one.
-                    "scaffold": {"weight": 0.4, "span_min": 12,
-                                 "span_max": 30, "spatial": True},
+                    "scaffold": {"kind": "scaffold", "weight": 0.4,
+                                 "span_min": 12.0, "span_max": 30,
+                                 "spatial": True},
                 },
             },
         },
@@ -238,6 +272,7 @@ data_configs = {
                 "mol_2_type": ListValue(["ions"]),
             },
         },
+        **deepcopy(PROTENIX_MSA_TEMPLATE),
         **deepcopy(default_weighted_pdb_configs),
     },
     # For SFT: antibody CDR design. Prepared by
@@ -261,6 +296,24 @@ data_configs = {
                 "mol_2_type": ListValue(["ions"]),
             },
         },
+        # MSAs and templates come from the PROTENIX store, which already
+        # covers this corpus completely. Measured on 150 design_train
+        # structures: 528 of 528 unique protein ENTITY sequences are in
+        # `protenix/common/seq_to_pdb_index.json` -- 100%, nothing missing.
+        #
+        # The key is the entity sequence from `bioassembly_dict["sequences"]`
+        # (`msa_featurizer.py:488`), NOT a string rebuilt from resolved
+        # residues -- that drops disordered loops and matches almost
+        # nothing (35.9% on the same sample), which is what made this look
+        # like a data gap rather than a missing config block.
+        #
+        # Without this block the dataset falls back to the GLOBAL msa
+        # paths, whose `prot_msadir_raw_paths` is $MOL_ROOT_DIR/
+        # mmcif_msa_template -- a directory that does not exist. Every
+        # sample was single-sequence, so `profile` was a one-hot of the
+        # native residue and `msa_mask` was the only thing between the
+        # model and the answer.
+        **deepcopy(PROTENIX_MSA_TEMPLATE),
         **deepcopy(default_weighted_pdb_configs),
     },
     # For SFT: the held-out arm of design_train. Same preparation, same
@@ -282,6 +335,7 @@ data_configs = {
                 "mol_2_type": ListValue(["ions"]),
             },
         },
+        **deepcopy(PROTENIX_MSA_TEMPLATE),
         **deepcopy(default_test_configs),
         # Overrides the test defaults deliberately. `default_test_configs`
         # has crop_size -1 (no crop) and a pure interface crop, which would

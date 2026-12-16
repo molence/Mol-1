@@ -44,31 +44,38 @@ flags:
   checkpoint_interval: 200
   warmup_steps: 50
 
-  # -- MSAs and templates OFF, for two independent reasons.
-  #    TODO Rajesh Ilango: turn these back ON -- the blocker below is gone.
+  # -- Protein MSAs and templates ON (2026-12-14). They were off since the
+  #    fork; the leak that justified it is now closed at the source.
   #
-  # 1. Correctness. msa[0] and `profile` are built from the NATIVE entity
-  #    sequence (msa_featurizer.py:490), which the runtime blanker never
-  #    touches -- it edits atom_array only. So at a blanked CDR position the
-  #    profile's argmax IS the answer, the sequence head learns to copy it,
-  #    and the loss curve looks BETTER.
+  #    Why they were off: msa[0] and `profile` are built from the NATIVE
+  #    entity sequence (msa_featurizer.py:490), which the blanker never
+  #    touches -- it edits atom_array only. At a blanked position the
+  #    profile's argmax IS the answer, the sequence head learns to copy
+  #    it, and the loss curve looks BETTER. Templates leak the other half,
+  #    carrying the backbone across the designed span.
   #
-  #    The masking fix IS now implemented -- mol/design/{msa_mask,
-  #    template_mask}.py, both on by default. Measured on design_overfit:
-  #    profile.argmax == native identity at designed tokens is 100% with
-  #    data.design.msa_mask off and 0% with it on.
+  #    What closed it: mol/design/{msa_mask,template_mask}.py, BOTH ON BY
+  #    DEFAULT. Measured on design_overfit -- profile.argmax == native
+  #    identity at designed tokens is 100% with data.design.msa_mask off
+  #    and 0% with it on. Do not turn either mask off while these are on;
+  #    mol/launch/sft.py refuses the MSA half of that combination.
   #
-  #    NOTE turning enable_prot_msa off never closed this. It removes the
-  #    HOMOLOGS, not `profile` -- and with no homologs `profile` is a
-  #    perfect one-hot of the native residue, which the input embedder
-  #    folds into s_inputs and so into the DIFFUSION module. That is the
-  #    leading explanation for xid 460's 0.831 logged vs 0.025 on reload.
-  # 2. enable_rna_msa eagerly loads $MOL_ROOT_DIR/rna_msa/
+  #    NOTE turning enable_prot_msa off never closed this by itself. It
+  #    removes the HOMOLOGS, not `profile` -- and with no homologs
+  #    `profile` is a perfect one-hot of the native residue, which the
+  #    input embedder folds into s_inputs and so into the DIFFUSION
+  #    module. That is the leading explanation for xid 460's 0.831 logged
+  #    vs 0.025 on reload, and the reason "MSAs off" was never the
+  #    safeguard it looked like.
+  #
+  #    STILL OFF: enable_rna_msa eagerly loads $MOL_ROOT_DIR/rna_msa/
   #    rna_sequence_to_pdb_chains.json at construction, which this cache
   #    does not have -- and an antibody has no RNA to align anyway.
   data.msa.enable_rna_msa: false
-  data.msa.enable_prot_msa: false
-  data.template.enable_prot_template: false
+  # Masked columns are off-distribution for a trunk pretrained WITH MSAs,
+  # so random columns are dropped on every sample, designing or not.
+  # sft.py warns at 0.0. See mol/design/msa_mask.py.
+  data.msa.column_dropout: 0.05
   # The Fv trim, on with the table it needs. check_config refuses one
   # without the other, so these two move together.
   data.design.enable: true

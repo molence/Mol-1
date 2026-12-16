@@ -1215,3 +1215,48 @@ class TestAntibodyKnobsAreNotJudgedOnNonAntibodyData(unittest.TestCase):
         found = audit_of(self.WITH_AB).aggregate_violations()
         self.assertIn("crop_to_fv_is_inert", found)
         self.assertIn("binding_sites_never_drawn", found)
+
+
+class TestBudgetFlagsAreNotViolations(unittest.TestCase):
+    """`design/violations` must stay a BUG signal.
+
+    `banked_set_exceeds_the_crop` says in its own flag message that it is
+    "a crop-size decision rather than a bug", but it was summed into
+    `design/violations` anyway. xid 533 logged 490 violations of which 449
+    of 1000 samples were that flag -- a real invariant break would have
+    been invisible underneath it.
+    """
+
+    @staticmethod
+    def _audit():
+        a = DesignAudit.__new__(DesignAudit)
+        a.violations = {}
+        return a
+
+    def test_a_budget_flag_is_counted_separately(self):
+        a = self._audit()
+        a._flag("banked_set_exceeds_the_crop", "no room")
+        a._flag("banked_set_exceeds_the_crop", "no room")
+        broken, budget = a._counts()
+        self.assertEqual((broken, budget), (0.0, 2.0))
+
+    def test_a_real_invariant_still_counts_as_a_violation(self):
+        a = self._audit()
+        a._flag("design_region_is_stranded", "0 context")
+        broken, budget = a._counts()
+        self.assertEqual((broken, budget), (1.0, 0.0))
+
+    def test_the_two_do_not_mask_each_other(self):
+        """The xid 533 shape: many budget flags, one real bug."""
+        a = self._audit()
+        for _ in range(449):
+            a._flag("banked_set_exceeds_the_crop", "no room")
+        a._flag("crop_keeps_blanked_tokens", "lost one")
+        broken, budget = a._counts()
+        self.assertEqual(broken, 1.0, "the real bug must be visible")
+        self.assertEqual(budget, 449.0)
+
+    def test_both_counters_are_emitted(self):
+        a = self._audit()
+        a._flag("banked_set_exceeds_the_crop", "no room")
+        self.assertIn("banked_set_exceeds_the_crop", DesignAudit.BUDGET_FLAGS)

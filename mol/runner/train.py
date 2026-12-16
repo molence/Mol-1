@@ -252,9 +252,21 @@ class MolTrainer(object):
             if command:
                 config["submit_command"] = command
 
+            # A SIDECAR MUST NOT RENAME THE RUN IT JOINS. `wandb.init` with
+            # an existing `id` and `resume="allow"` APPLIES `name`, so a
+            # refold launched as `--name refold --xid 532` renamed
+            # `00000532_protenix-boltzgen-mix` to `00000532_refold` -- the
+            # training run lost its name to a job that only scored one of
+            # its checkpoints. Observed on xid 532.
+            #
+            # `None` leaves an existing run's name alone. On the rare first
+            # write it lets wandb generate one, which is the right signal:
+            # a sidecar that created its own run is a sidecar pointed at a
+            # run that does not exist.
+            joining = bool(str(getattr(self.configs, "refold_section", "") or ""))
             self.wandb.init(
                 project=self.configs.project,
-                name=self.run_name,
+                name=None if joining else self.run_name,
                 # to_dict, not vars: vars() dumps the ConfigDict's own
                 # attributes (_fields, _locked, _sort_keys...) with the
                 # real config buried inside _fields as YAML strings,
@@ -826,6 +838,13 @@ class MolTrainer(object):
         for test_name, test_dl in self.test_dls.items():
             self.print(f"Testing on {test_name}")
             evaluated_pids = []
+            #: One row per STRUCTURE, written beside the run as a CSV.
+            #: The aggregate hides the distribution: a mean lDDT that moves
+            #: 0.65 -> 0.63 between two checkpoints is the same number
+            #: whether every structure slipped a little or four collapsed
+            #: and the rest improved. Those are different regressions and
+            #: only one of them is a folding problem.
+            per_structure: list[dict] = []
             total_batch_num = len(test_dl)
             for index, batch in enumerate(tqdm(test_dl)):
                 batch = to_device(batch, self.device)
@@ -889,7 +908,17 @@ class MolTrainer(object):
                 # Update metric aggregator. `to_host` for the same reason as
                 # the training path: one transfer rather than one `.item()`
                 # per key, and an eval set carries the same ~90 keys.
-                for key, value in to_host(simple_metrics).items():
+                host_metrics = to_host(simple_metrics)
+                # EVERY metric, not the wandb subset. `EVAL_METRIC_KEEP`
+                # exists to keep 51 per-residue counters out of a panel
+                # list; a CSV has no such problem and the whole point of
+                # this file is that nothing is lost.
+                per_structure.append({
+                    "pdb_id": pid[0] if isinstance(pid, (list, tuple)) else pid,
+                    **{k: float(v) for k, v in host_metrics.items()
+                       if isinstance(v, (int, float))},
+                })
+                for key, value in host_metrics.items():
                     # Same shortening on the eval side, so a reader can put
                     # `design/recovery` next to `eval/recovery` and see one
                     # quantity rather than two spellings of it.
@@ -912,8 +941,174 @@ class MolTrainer(object):
 
             metrics = simple_metric_wrapper.calc()
             self.print(f"Step {self.step}, eval {test_name}: {metrics}")
+            self._write_per_structure_csv(test_name, ema_suffix, per_structure)
             if self.configs.use_wandb and DIST_WRAPPER.rank == 0:
-                self.wandb.log(metrics, step=self.step)
+                self._log_eval_metrics(metrics)
+
+    #: What an eval LOGS, as prefixes matched after the namespace segment.
+    #: An eval computes 103 metrics; logging all of them buries the handful
+    #: anyone reads under 51 per-residue counters and a codebook breakdown.
+    #: These are the FOLDING KPIs:
+    #:
+    #:   lddt/      -- the eight `lddt/complex/*` variants. The three
+    #:                 `.rank1` ones are the confidence KPIs: `rank1` minus
+    #:                 `random` is what the ranking head is worth, and
+    #:                 `best` minus `rank1` is what picking wrong costs.
+    #:                 They are only meaningful with N_sample > 1; at
+    #:                 N_sample=1 all eight collapse to one number.
+    #:   rmsd_      -- `rmsd_context` (can it fold) against `rmsd_designed`
+    #:                 and `rmsd_designed_ca` (can it design). The split is
+    #:                 the point.
+    #:   smooth_lddt_loss, bond_loss -- geometry sanity.
+    #:
+    #: Computation is untouched: everything is still calculated and still
+    #: printed to the job log by the `self.print` above, so a dropped metric
+    #: is recoverable from the log without a re-run. This only decides what
+    #: reaches wandb.
+    EVAL_METRIC_KEEP: tuple[str, ...] = (
+        "lddt", "rmsd_", "smooth_lddt_loss", "bond_loss",
+    )
+
+    @classmethod
+    def _keep_eval_metric(cls, key: str) -> bool:
+        """Is `key` a folding KPI? Matched after the namespace segment,
+        so `eval/rmsd_context.avg` and `eval_ema/rmsd_context.avg` both
+        answer the same way."""
+        body = key.split("/", 1)[1] if "/" in key else key
+        return body.startswith(cls.EVAL_METRIC_KEEP)
+
+    #: Where per-structure eval CSVs go, under the run directory.
+    EVAL_CSV_DIRNAME = "refold"
+
+    def _write_per_structure_csv(
+        self, test_name: str, ema_suffix: str, rows: list
+    ) -> None:
+        """One CSV per checkpoint: `<run_dir>/refold/<step>[_suffix].csv`.
+
+        WHY A FILE AND NOT MORE WANDB SERIES. The aggregate answers "is the
+        model worse"; it cannot answer "worse everywhere, or broken on four
+        structures". A mean lDDT of 0.65 -> 0.63 is the same number whether
+        every structure slipped a little or a handful collapsed, and only
+        one of those is a folding regression. Keeping the rows makes that
+        separable after the fact, without re-running a 90 s/structure eval.
+
+        Named by STEP because that is the checkpoint's identity -- the same
+        reason `refold_checkpoint.sh` reads the step off the filename. A
+        sidecar scoring checkpoint 2,000 writes `2000.csv` whatever order
+        the refolds ran in, so the directory is a time series by name
+        alone.
+
+        Rank 0 only: every rank evaluates a shard, and the aggregate is
+        already gathered by the metric wrapper. Writing from each rank
+        would interleave partial files under one name.
+
+        Never raises. This is telemetry attached to work that is already
+        done, and the same argument the wandb path makes.
+        """
+        if DIST_WRAPPER.rank != 0 or not rows:
+            return
+        import csv as _csv
+
+        try:
+            out_dir = os.path.join(self.run_dir, self.EVAL_CSV_DIRNAME)
+            os.makedirs(out_dir, exist_ok=True)
+            # One file per (step, test set, ema copy). The step alone would
+            # collide when a run evaluates two test sets, and the ema copy
+            # is a different model.
+            parts = [str(self.step)]
+            if len(self.test_dls) > 1:
+                parts.append(test_name)
+            if ema_suffix:
+                parts.append(ema_suffix.strip("_"))
+            path = os.path.join(out_dir, "_".join(parts) + ".csv")
+
+            # Union of keys, because a structure that failed a readout is
+            # missing that column rather than carrying a zero -- and a zero
+            # lDDT and an absent one mean very different things.
+            fields = ["pdb_id", "step", "test_set"]
+            seen = set(fields)
+            for row in rows:
+                for k in row:
+                    if k not in seen:
+                        seen.add(k)
+                        fields.append(k)
+            with open(path, "w", newline="") as handle:
+                writer = _csv.DictWriter(handle, fieldnames=fields,
+                                         extrasaction="ignore")
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow({"step": self.step,
+                                     "test_set": test_name, **row})
+            self.print(f"per-structure eval -> {path} ({len(rows)} rows)")
+        except Exception as e:  # noqa: BLE001
+            logging.warning("[eval-csv] write failed at step %s: %s",
+                            self.step, e)
+
+    def _log_eval_metrics(self, metrics: dict) -> None:
+        """Log one eval's FOLDING metrics, to the global step or a refold axis.
+
+        Filtered by `EVAL_METRIC_KEEP` -- see there for what survives and
+        why. The filter is applied before either path below, so an eval and
+        a sidecar refold log the same set.
+
+        WHY THERE ARE TWO PATHS. An in-training eval happens AT the step it
+        describes, so wandb's implicit step is exactly right. A SIDECAR
+        refold does not: it scores checkpoint 2,000 while training may be at
+        20,000, and wandb requires the step to increase monotonically within
+        a run -- an out-of-order `step=` is warned about and DROPPED, so a
+        backfill or an out-of-order sweep would silently log nothing.
+
+        The fix is the one df-boltzgen uses (`df_boltzgen/eval/wandb_sync.py`):
+        give the series their own x-axis with `define_metric`, put the
+        checkpoint's step in it as a VALUE, and call `log()` with no `step=`.
+        Then order stops mattering and a point lands where the checkpoint
+        says, not where training happens to be.
+
+        The prefix doubles as the wandb SECTION -- panels are grouped by the
+        part of the key before the first `/` -- so `refold_section=refolding`
+        puts every one of these under a `refolding` section rather than
+        interleaving them with the training run's own `eval/*` charts.
+
+        `define_metric` is idempotent and guarded: telemetry must never be
+        the thing that fails a run that has already done the expensive work.
+        """
+        metrics = {k: v for k, v in metrics.items()
+                   if self._keep_eval_metric(k)}
+        if not metrics:
+            return
+        section = str(getattr(self.configs, "refold_section", "") or "")
+        if not section:
+            self.wandb.log(metrics, step=self.step)
+            return
+        axis = f"{section}/step"
+        if not getattr(self, "_refold_axis_defined", False):
+            try:
+                self.wandb.define_metric(axis)
+                self.wandb.define_metric(f"{section}/*", step_metric=axis)
+            except Exception as e:  # noqa: BLE001
+                logging.warning("[refold] define_metric failed: %s", e)
+            self._refold_axis_defined = True
+        # Re-prefix into the section. The leading `eval/` is replaced rather
+        # than nested, so a key reads `refolding/lddt`, not
+        # `refolding/eval/lddt` -- one name for one quantity, the same
+        # argument the eval namespace makes above.
+        payload = {
+            f"{section}/{k.split('/', 1)[1] if '/' in k else k}": v
+            for k, v in metrics.items()
+        }
+        payload[axis] = float(self.step)
+        # The axis again, as an ordinary metric. `refolding/step` is bound
+        # as the x-axis by `define_metric`, and wandb keeps x-axis series
+        # out of the panel list -- so the step a point describes was
+        # visible nowhere in the UI, which is how a refold of checkpoint
+        # 500 and one of checkpoint 20,000 became indistinguishable.
+        # Two keys for one quantity, deliberately: one positions the point,
+        # the other is readable.
+        payload[f"{section}/checkpoint_step"] = float(self.step)
+        try:
+            self.wandb.log(payload)
+        except Exception as e:  # noqa: BLE001
+            logging.warning("[refold] log failed at step %s: %s", self.step, e)
 
     def update(self) -> None:
         """

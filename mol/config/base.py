@@ -49,6 +49,11 @@ basic_configs = {
         ""
     ],  # params with substring will be finetuned with different learning rate: finetune_optim_configs["lr"]
     "eval_only": False,
+    # Sidecar refold evals: the wandb SECTION their metrics land in, and the
+    # switch that puts them on their own x-axis. Empty = off (metrics go to
+    # `eval/*` against the global step, which is what an in-training eval
+    # wants). See `MolTrainer._log_eval_metrics`.
+    "refold_section": "",
     # Empty means LOAD NOTHING: `train.py:502` is a bare
     # `if self.configs.load_checkpoint_path:`, so an empty value trains from
     # random init rather than falling back to anything. (Inference does fall

@@ -109,6 +109,11 @@ class TestMutualExclusion(unittest.TestCase):
                **{"data": copy.deepcopy(data_configs)}}
         parsed = parse_configs(cfg, arg_str="", fill_required_with_null=True)
         parsed.data.design.enable = over.pop("blanking", True)
+        # Name the mode: nothing ships enabled, and design-on-with-no-mode
+        # is refused rather than defaulted. These tests are about the
+        # identity mechanism, not about mode selection.
+        parsed.data.design.task_mode.abselector.enable = True
+        parsed.data.design.task_mode.generate.enable = False
         parsed.data.design.identity = over.pop("identity", "codebook")
         parsed.data.design.codebook_reference = over.pop("reference", "zero")
         parsed.design_sequence_head.enable = over.pop("head", False)

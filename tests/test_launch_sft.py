@@ -98,6 +98,18 @@ class TestShippedSpec:
 # validators specific to Mol-1
 # --------------------------------------------------------------------------
 
+def _consistency(flags):
+    """`sft.check_design_consistency` with a mode named.
+
+    It reads the shipped default when a mode flag is absent, and no mode
+    ships enabled any more -- so a flags dict silent about the mode is
+    refused before it reaches whatever the test is actually about. Tests
+    that ARE about mode selection pass their own flag, which wins.
+    """
+    return sft.check_design_consistency(
+        {"data.design.task_mode.abselector.enable": "true", **flags})
+
+
 class TestValidators:
     def test_unknown_flag_is_refused(self):
         with pytest.raises(LaunchConfigError, match="not Mol-1 config keys"):
@@ -105,12 +117,12 @@ class TestValidators:
 
     def test_design_run_with_strict_load_is_refused(self):
         with pytest.raises(LaunchConfigError, match="load_strict"):
-            sft.check_design_consistency(
+            _consistency(
                 {"design_sequence_head.enable": True, "load_strict": True})
 
     def test_design_run_whose_ema_misses_the_head_is_refused(self):
         with pytest.raises(LaunchConfigError, match="ema_mutable_param_keywords"):
-            sft.check_design_consistency({
+            _consistency({
                 "design_sequence_head.enable": True, "load_strict": False,
                 "ema_decay": 0.999, "ema_mutable_param_keywords": ["lora_"]})
 
@@ -123,7 +135,7 @@ class TestValidators:
         projection is pretrained, so its frozen copy just evaluates a bit
         worse than it should with no value to notice."""
         with pytest.raises(LaunchConfigError, match="linear_no_bias_f"):
-            sft.check_design_consistency({
+            _consistency({
                 "lora.enable": True, "lora.train_atom_inputs": True,
                 "load_strict": False, "ema_decay": 0.999,
                 "ema_mutable_param_keywords": ["lora_"]})
@@ -131,7 +143,7 @@ class TestValidators:
     def test_naming_the_projection_in_the_ema_keywords_passes(self):
         # `design_mask_channel` is in the list because it is on by default
         # in this fork, so EMA has to track it like any other new module.
-        sft.check_design_consistency({
+        _consistency({
             "lora.enable": True, "lora.train_atom_inputs": True,
             "load_strict": False, "ema_decay": 0.999,
             "ema_mutable_param_keywords": ["lora_", "linear_no_bias_f",
@@ -140,7 +152,7 @@ class TestValidators:
     def test_leaving_the_knob_off_needs_no_extra_keyword(self):
         """No extra keyword for `train_atom_inputs`, that is -- the mask
         channel still needs its own, since it is on by default."""
-        sft.check_design_consistency({
+        _consistency({
             "lora.enable": True, "load_strict": False, "ema_decay": 0.999,
             "ema_mutable_param_keywords": ["lora_", "design_mask_channel"]})
 
@@ -152,7 +164,7 @@ class TestValidators:
         skip, so this is checked before that early return.
         """
         with pytest.raises(LaunchConfigError, match="nothing will emit"):
-            sft.check_design_consistency({
+            _consistency({
                 "loss.weight.design_sequence": 1.0,
                 "design_sequence_head.enable": False,
                 "lora.enable": False})
@@ -160,7 +172,7 @@ class TestValidators:
     def test_a_zero_weight_with_no_head_is_fine(self):
         # `load_strict` is spelled out because the mask channel is on by
         # default, so this is still a design run even with the head off.
-        sft.check_design_consistency({
+        _consistency({
             "loss.weight.design_sequence": 0, "load_strict": False,
             "design_sequence_head.enable": False, "lora.enable": False})
 
@@ -174,14 +186,14 @@ class TestValidators:
         closes the leak -- turning the mask off is the mistake.
         """
         with pytest.raises(LaunchConfigError, match="read the answer off it"):
-            sft.check_design_consistency({
+            _consistency({
                 "data.design.enable": True, "data.msa.enable_prot_msa": True,
                 "data.design.msa_mask": False,
                 "design_sequence_head.enable": True, "load_strict": False})
 
     def test_design_run_with_prot_msa_and_the_mask_is_allowed(self):
         # The configuration the repo now wants. It must not raise.
-        sft.check_design_consistency({
+        _consistency({
             "data.design.enable": True, "data.msa.enable_prot_msa": True,
             "data.design.msa_mask": True, "data.msa.column_dropout": 0.05,
             "design_sequence_head.enable": True, "load_strict": False})
@@ -189,21 +201,21 @@ class TestValidators:
     def test_the_mask_defaults_on_so_an_unset_flag_is_allowed(self):
         # `data.design.msa_mask` defaults True in mol/config/data.py, so a
         # flags dict that never mentions it is the safe case, not the leak.
-        sft.check_design_consistency({
+        _consistency({
             "data.design.enable": True, "data.msa.enable_prot_msa": True,
             "design_sequence_head.enable": True, "load_strict": False})
 
     def test_templates_with_design_and_no_mask_is_refused(self):
         # A template is a photograph of the backbone design_rmsd grades.
         with pytest.raises(LaunchConfigError, match="photograph of the backbone"):
-            sft.check_design_consistency({
+            _consistency({
                 "data.design.enable": True,
                 "data.template.enable_prot_template": True,
                 "data.design.template_mask": False,
                 "design_sequence_head.enable": True, "load_strict": False})
 
     def test_templates_with_design_and_the_mask_is_allowed(self):
-        sft.check_design_consistency({
+        _consistency({
             "data.design.enable": True,
             "data.template.enable_prot_template": True,
             "data.design.template_mask": True,
@@ -211,13 +223,13 @@ class TestValidators:
 
     def test_the_template_mask_defaults_on(self):
         # Unset means on, so an old spec is safe rather than leaking.
-        sft.check_design_consistency({
+        _consistency({
             "data.design.enable": True,
             "data.template.enable_prot_template": True,
             "design_sequence_head.enable": True, "load_strict": False})
 
     def test_templates_off_needs_no_mask(self):
-        sft.check_design_consistency({
+        _consistency({
             "data.design.enable": True,
             "data.template.enable_prot_template": False,
             "data.design.template_mask": False,
@@ -227,30 +239,42 @@ class TestValidators:
         # A quality knob, not a correctness one: 0.0 is legitimate for an
         # experiment that wants the mask isolated.
         with caplog.at_level("WARNING"):
-            sft.check_design_consistency({
+            _consistency({
                 "data.design.enable": True, "data.msa.enable_prot_msa": True,
                 "data.msa.column_dropout": 0.0,
                 "design_sequence_head.enable": True, "load_strict": False})
         assert "column_dropout" in caplog.text
 
-    def test_the_shipped_spec_has_msas_and_templates_off(self):
+    def test_the_shipped_spec_turns_rna_msas_off_and_leaves_the_rest_on(self):
+        """Protein MSAs and templates were turned ON (2026-12-15) once
+        `mol/design/{msa_mask,template_mask}.py` closed the leak that had
+        justified disabling them. Only `enable_rna_msa` stays off, and for
+        an unrelated reason: it eagerly loads
+        `$MOL_ROOT_DIR/rna_msa/rna_sequence_to_pdb_chains.json` at
+        construction, which this cache does not have.
+
+        Column dropout must come with them -- the trunk was pretrained
+        WITH MSAs and has never seen a masked column, so masking only the
+        designed ones is off-distribution exactly where the task is
+        hardest."""
         spec, _ = sft.build_spec(_args())
-        for key in ("data.msa.enable_prot_msa", "data.msa.enable_rna_msa",
-                    "data.template.enable_prot_template"):
-            assert spec.flags[key] is False, key
+        assert spec.flags["data.msa.enable_rna_msa"] is False
+        assert spec.flags.get("data.msa.enable_prot_msa", True) is not False
+        assert spec.flags.get("data.template.enable_prot_template", True) is not False
+        assert float(spec.flags["data.msa.column_dropout"]) > 0.0
 
     def test_design_run_with_covering_ema_passes(self):
         # "Covering" now includes `design_mask_channel`: it is on by default,
         # so it is a trainable module in this run whether or not the spec
         # mentions it, and an EMA copy left at init is invisible in the curve.
-        sft.check_design_consistency({
+        _consistency({
             "design_sequence_head.enable": True, "lora.enable": True,
             "load_strict": False, "ema_decay": 0.999,
             "ema_mutable_param_keywords": ["lora_", "design_sequence_head",
                                            "design_mask_channel"]})
 
     def test_ema_off_needs_no_keywords(self):
-        sft.check_design_consistency({
+        _consistency({
             "design_sequence_head.enable": True, "load_strict": False,
             "ema_decay": -1.0, "ema_mutable_param_keywords": []})
 
@@ -258,7 +282,7 @@ class TestValidators:
         # "No design modules" has to be said now rather than implied by
         # omission: `design_mask_channel` is on by default in this fork, so
         # an empty flag set is a run WITH a design module.
-        sft.check_design_consistency({"load_strict": True,
+        _consistency({"load_strict": True,
                                       "design_mask_channel.enable": False})
 
     def test_the_mask_channel_default_is_what_the_check_assumes(self):
@@ -271,7 +295,7 @@ class TestValidators:
         # So an empty flag set is a design run, and strict loading is wrong
         # for it even though nothing in the flags says "design".
         with pytest.raises(LaunchConfigError, match="load_strict"):
-            sft.check_design_consistency({"load_strict": True})
+            _consistency({"load_strict": True})
 
     def test_colon_in_base_dir_is_refused(self):
         # fsspec reads the text before a colon as a URI protocol.
@@ -1049,7 +1073,7 @@ class TestGeneratePinsAreAnnouncedAtSubmit:
         import logging
 
         with caplog.at_level(logging.WARNING):
-            sft.check_design_consistency(
+            _consistency(
                 {**self.BASE, "data.design.task_mode.abselector.loop_design": 1.0,
                  "data.design.task_mode.abselector.loop_fold": 0.3})
         # `getMessage()`, not `r.message % r.args`: caplog's handler has
@@ -1068,7 +1092,7 @@ class TestGeneratePinsAreAnnouncedAtSubmit:
         import logging
 
         with caplog.at_level(logging.WARNING):
-            sft.check_design_consistency(
+            _consistency(
                 {**self.BASE, "data.design.task_mode.abselector.loop_design": 0.0,
                  "data.design.task_mode.abselector.loop_fold": 0.0})
         # `getMessage()`, not `r.message % r.args`: caplog's handler has
@@ -1083,7 +1107,7 @@ class TestGeneratePinsAreAnnouncedAtSubmit:
         import logging
 
         with caplog.at_level(logging.WARNING):
-            sft.check_design_consistency(
+            _consistency(
                 {"data.design.task_mode.abselector.enable": True,
                  "load_strict": False,
                  "data.design.task_mode.abselector.loop_design": 1.0})
@@ -1092,7 +1116,7 @@ class TestGeneratePinsAreAnnouncedAtSubmit:
     def test_it_does_not_raise(self):
         # A warning, not a refusal: the combination is now well-defined, it
         # just is not what the flags literally say.
-        sft.check_design_consistency(
+        _consistency(
             {**self.BASE, "data.design.task_mode.abselector.loop_design": 1.0})
 
 
@@ -1116,7 +1140,7 @@ class TestTheCropMixPinIsAnnouncedAtSubmit:
         import logging
 
         with caplog.at_level(logging.WARNING, logger="mol.launch.sft"):
-            sft.check_design_consistency({**self.BASE, **flags})
+            _consistency({**self.BASE, **flags})
         return caplog.text
 
     def test_generate_announces_it(self, caplog):

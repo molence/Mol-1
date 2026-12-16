@@ -3,7 +3,7 @@
 WHY CLASSES
 -----------
 These started as four module functions with a string switch
-(``if shape == "chain": ... elif shape == "multi": ...``). That shape was
+(``if shape == "chain": ... elif shape == "single": ...``). That shape was
 wrong in three ways that only show up as the set grows:
 
 * every shape re-derived which residues are designable, and the filters
@@ -120,8 +120,15 @@ def composition(atom_array) -> str:
     other = sorted(set(chains[real & (mol != "protein")].tolist()))
     if not prot:
         return "none"
+    # THE 2x2 BOLTZGEN KEYS ON (`data/const.py:3273-3315`): protein count
+    # crossed with "is there anything non-protein". We used to collapse the
+    # second axis once there were two protein chains, which was harmless
+    # while every shape's target side could be protein -- `nonprot_interface`
+    # is the first shape that NEEDS a non-protein chain, and without the
+    # split it would be drawn on multi-protein structures that have none and
+    # silently fall back.
     if len(prot) > 1:
-        return "multi_prot"
+        return "multi_prot+partner" if other else "multi_prot"
     return "prot+partner" if other else "monomer"
 
 
@@ -142,10 +149,43 @@ def spec_of(value: Any, **defaults) -> dict:
     """
     out = dict(defaults)
     if isinstance(value, Mapping):
-        out.update({k: v for k, v in value.items() if v is not None})
+        out.update({k: v for k, v in value.items()
+                    if v is not None and k != "kind"})
     elif value is not None:
         out["weight"] = value
     return out
+
+
+def kind_of(value: Any, key: str) -> str:
+    """Which SHAPES class a `shape` entry asks for.
+
+    The shipped config always writes ``kind`` explicitly::
+
+        "paratope_ball": {"kind": "single", "weight": 0.3, "spatial": True}
+
+    because the key is a FREE NAME and nothing else in the entry says what
+    it is. Two fallbacks exist and both are deliberate:
+
+    * a bare number (``"chain": 0.4``) has nowhere to put a ``kind``, and
+      the shorthand is worth keeping -- see :func:`spec_of`;
+    * an entry whose KEY IS ITSELF A KIND needs no ``kind``, which is what
+      lets a test write ``{"single": 1, "chain": 0}`` and mean it.
+
+    Anything else is a name with no kind, and that is an error rather than
+    a guess: the alternative is a typo'd kind silently becoming a shape
+    nobody asked for, at a weight somebody did.
+    """
+    kind = None
+    if isinstance(value, Mapping):
+        kind = value.get("kind")
+    kind = str(kind) if kind else key
+    if kind not in SHAPES:
+        raise ValueError(
+            f"shape entry {key!r} asks for kind {kind!r}, which is not a "
+            f"shape. Known kinds: {sorted(SHAPES)}. Give the entry an "
+            f"explicit \"kind\" unless its key is already one of them."
+        )
+    return kind
 
 
 class DesignShape:
@@ -162,7 +202,43 @@ class DesignShape:
     def __init__(self, weight: float = 0.0, span_min: int = 5,
                  span_max: int = 30, spatial: bool = False,
                  interface_bias: float = 0.0,
-                 interface_cutoff: float = INTERFACE_CUTOFF, **extra: Any):
+                 interface_cutoff: float = INTERFACE_CUTOFF,
+                 name: Optional[str] = None, multi_chain: bool = False,
+                 window: int = 1, **extra: Any):
+        #: The CONFIG KEY this instance was built from, which is not the
+        #: same as its kind. `SHAPES` maps kind -> class, and a config may
+        #: name the same kind more than once, so the instance carries the
+        #: key and `kind` carries the class. Without the split there is
+        #: exactly one `single` per experiment, and a run cannot hold a
+        #: spatial single AND a sequence single at different weights --
+        #: which is the whole reason the two are separable knobs.
+        self.name = name or type(self).name
+        #: Spatial only, and ignored on the sequence path. A ball that is
+        #: not stopped by a chain boundary: the seed is drawn on one chain
+        #: and the ball takes every designable residue within the radius,
+        #: whichever chain it belongs to. That is a different task from
+        #: `interface` -- it designs BOTH sides of whatever it lands on
+        #: rather than one side of a split, and it needs no split to exist,
+        #: so it is realisable on a monomer with two domains in contact.
+        self.multi_chain = bool(multi_chain)
+        #: Residues of SEQUENCE CONTEXT each selected residue drags in with
+        #: it, on its own chain. 1 = off, which is what most shapes ship.
+        #:
+        #: WHY IT EXISTS. A rank-ordered selection -- `InterfaceRegion`,
+        #: or any `spatial` ball -- picks residues by distance, and
+        #: distance order is scattered in SEQUENCE order. Measured on xid
+        #: 532, `design/span_pieces` sat at a median of 26.5: the designed
+        #: region was ~27 disjoint fragments, under two residues each.
+        #: That is a scatter, not a region, and it is what drove that
+        #: run's `rmsd_designed` (median 11.3 A) against xid 533's 3.2 A
+        #: on the same codebase.
+        #:
+        #: BoltzGen does not have this problem because its distance-ordered
+        #: walk drags a contiguous window in with every token it accepts
+        #: (`data/crop/multimer.py:368-401`, `neighborhood_size` 2-18
+        #: sampled per sample). Their region is compact in space AND made
+        #: of runs. This is that, as one knob.
+        self.window = max(1, int(window))
         self.weight = max(0.0, float(weight))
         #: ``span_min`` read as ANGSTROM -- what it means when `spatial`.
         #: Kept before the int cast so a fractional radius survives; as a
@@ -191,11 +267,22 @@ class DesignShape:
         self.interface_cutoff = float(interface_cutoff)
         self.extra = extra
 
+    @property
+    def kind(self) -> str:
+        """The registry name -- what this shape IS, not what it is called.
+
+        Branch on this, never on `name`: `name` is a config key an
+        experiment chooses freely.
+        """
+        return type(self).name
+
     def __repr__(self) -> str:
         size = (f"r={self.radius:g}A<={self.span_max}res" if self.spatial
                 else f"{self.span_min}-{self.span_max}")
-        return (f"{type(self).__name__}(weight={self.weight:.3f}, {size}, "
-                f"{'spatial' if self.spatial else 'sequence'})")
+        scope = ",multi-chain" if (self.spatial and self.multi_chain) else ""
+        tag = "" if self.name == self.kind else f"{self.name}:"
+        return (f"{tag}{type(self).__name__}(weight={self.weight:.3f}, {size}, "
+                f"{'spatial' if self.spatial else 'sequence'}{scope})")
 
     # ---- feasibility -----------------------------------------------------
     def feasible(self, comp: str) -> bool:
@@ -245,6 +332,28 @@ class DesignShape:
         coord = np.asarray(atom_array.coord)
         cents = np.stack([coord[on & (seq_ids == n)].mean(axis=0) for n in nums])
         return nums, cents
+
+    def centroids_all(self, atom_array, pool, chains, seq_ids):
+        """``(chain ids, residue numbers, [n,3] centroids)`` for EVERY
+        designable residue of the assembly.
+
+        The chain-scoped :meth:`centroids` returns residue numbers alone,
+        which identify a residue only once the caller has already fixed a
+        chain. Across chains that is not an identity: two chains routinely
+        both have a residue 42, so a mask rebuilt from bare `seq_ids`
+        would design both. This returns the chain alongside the number so
+        the pair can be rebuilt unambiguously.
+        """
+        on = pool
+        coord = np.asarray(atom_array.coord)
+        pairs = sorted(set(zip(chains[on].tolist(), seq_ids[on].tolist())))
+        if not pairs:
+            return np.array([]), np.array([]), np.zeros((0, 3))
+        ch = np.array([c for c, _ in pairs])
+        nums = np.array([int(n) for _, n in pairs])
+        cents = np.stack([coord[on & (chains == c) & (seq_ids == n)].mean(axis=0)
+                          for c, n in pairs])
+        return ch, nums, cents
 
     def region_of(self, rng, atom_array, pool, chains, seq_ids, chain: str,
                   size: Optional[int] = None,
@@ -378,6 +487,86 @@ class DesignShape:
               if f"{chain}:{n}" in touching]
         return uniform if not at else at[int(rng.integers(len(at)))]
 
+    # ---- the assembly-wide cap -------------------------------------------
+    @staticmethod
+    def cap_fraction(region: np.ndarray, atom_array, eligible: np.ndarray,
+                     fraction: float) -> tuple[np.ndarray, str]:
+        """Trim `region` so no chain designs more than `fraction` of itself.
+
+        WHY THIS EXISTS, in one measurement. Nothing bounded how much of a
+        chain a shape could take: `Scaffold` keeps a motif and designs
+        everything else, `WholeChain` designs all of it, and on a
+        400-residue protenix chain both produce a task window the size of
+        the whole crop. xid 529 ran with `mean_window_residues` 334-388
+        against `train_crop_size` 384 and threw two kinds of exception
+        from it -- a crop that could not keep its promise
+        (`ContiguousCropping dropped 25 of 346`) and a chain permutation
+        that KeyError'd because whole entities had been cropped away to
+        make room. Every component downstream assumes a chain has some
+        context left; this is the knob that makes that true.
+
+        Applied per CHAIN and not per assembly: the thing that runs out is
+        one chain's room, and a cap on the total would let a long chain be
+        taken whole as long as a short one was spared.
+
+        The kept residues are the FIRST ones in sequence order, which keeps
+        a contiguous task contiguous. A scattered task stays scattered --
+        this bounds size, it does not repair shape.
+
+        ``fraction >= 1.0`` returns the region untouched and costs nothing,
+        which is what ships: this changes no existing run unless it is set.
+        """
+        if fraction >= 1.0 or not region.any():
+            return region, ""
+        pool, chains, seq_ids, _k = designable(atom_array, eligible)
+        out = region.copy()
+        trimmed: list[str] = []
+        for chain in np.unique(chains[region]):
+            on = chains == chain
+            n_designable = len(set(seq_ids[pool & on].tolist()))
+            picked = sorted(set(seq_ids[region & on].tolist()))
+            allowed = max(1, int(n_designable * float(fraction)))
+            if len(picked) <= allowed:
+                continue
+            drop = picked[allowed:]
+            out &= ~(on & np.isin(seq_ids, drop))
+            trimmed.append(f"{chain}:{len(picked)}->{allowed}")
+        if not trimmed:
+            return region, ""
+        return out, f"capped at {fraction:g} of chain ({', '.join(trimmed)})"
+
+    def dilate(self, keys: Sequence[str], pool_keys: set[str]) -> set[str]:
+        """`keys` plus their +/- `window//2` sequence neighbours.
+
+        Keys are ``"chain:seq_id"``, so growing along sequence is an
+        integer step on the second field and the chain is carried along --
+        a window cannot leak onto the chain next door.
+
+        `pool_keys` is the shape's own candidate set, so dilation can only
+        reach residues the shape was already allowed to design. Without it
+        a window would quietly pull in a non-standard or unresolved
+        residue that `designable` had excluded for a measured reason.
+
+        ``window = 1`` returns the keys unchanged and costs one set()
+        -- which is what every shape but the rank-ordered ones ships.
+        """
+        if self.window <= 1:
+            return set(keys)
+        reach = self.window // 2
+        out: set[str] = set()
+        for key in keys:
+            chain, _, num = str(key).rpartition(":")
+            try:
+                centre = int(num)
+            except ValueError:
+                out.add(key)
+                continue
+            for step in range(-reach, reach + 1):
+                neighbour = f"{chain}:{centre + step}"
+                if neighbour in pool_keys:
+                    out.add(neighbour)
+        return out
+
     # ---- the thing subclasses implement ----------------------------------
     def select(self, rng, atom_array, eligible: np.ndarray
                ) -> tuple[np.ndarray, str]:
@@ -412,9 +601,11 @@ class SingleSpan(DesignShape):
         actually reaches is the structure's answer, up to ``span_max``
         residues and whatever the context floor leaves.
         """
+        if self.multi_chain:
+            return self._spatial_multi(rng, atom_array, eligible)
         pool, chains, seq_ids, _k = designable(atom_array, eligible)
         if not pool.any():
-            return np.zeros(len(pool), dtype=bool), "single: nothing designable"
+            return np.zeros(len(pool), dtype=bool), f"{self.name}: nothing designable"
         usable = [c for c in sorted(set(chains[pool].tolist()))
                   if len(self.residues(pool, chains, seq_ids, c))
                   > MIN_OWN_CONTEXT]
@@ -431,49 +622,291 @@ class SingleSpan(DesignShape):
                       f"within {self.radius:g} A (cap {self.span_max})")
 
 
-class MultiSpan(DesignShape):
-    """Several disjoint regions, drawn one at a time.
+    def _spatial_multi(self, rng, atom_array, eligible):
+        """A ball around a random point that CHAIN BOUNDARIES DO NOT STOP.
 
-    BoltzGen's ``structure_crops`` draws 2-5 disjoint regions the same
-    way -- pick one, remove it from the pool, repeat
-    (`data/select/protein.py:566`).
+        The single-chain ball asks "what is near this residue, on its own
+        chain". This asks "what is near this point", full stop -- so where
+        it lands on a contact it designs BOTH sides of it.
+
+        NOT THE SAME TASK AS `interface`, which splits the protein chains
+        into a redesign side and a target side and rewrites one of them.
+        This needs no split: it is realisable on a monomer whose two
+        domains touch, and on a complex it produces a region that spans
+        the interface rather than facing it. The two answer different
+        questions and a mix can hold both.
+
+        THE SEED IS STILL DRAWN ON ONE CHAIN, through the same `_seed` the
+        single-chain path uses, so `interface_bias` keeps working
+        unchanged: bias the seed onto a contact and the ball straddles it.
+
+        EVERY CHAIN KEEPS ITS CONTEXT. The count cap is global, but
+        `MIN_OWN_CONTEXT` is per chain -- the thing that runs out is one
+        chain's room, exactly as in `cap_fraction`. When a chain is over
+        its allowance the FARTHEST residues go first, so what is left is
+        still a ball rather than an arbitrary subset.
+        """
+        pool, chains, seq_ids, _k = designable(atom_array, eligible)
+        empty = np.zeros(len(pool), dtype=bool)
+        if not pool.any():
+            return empty, f"{self.name}: nothing designable"
+        usable = [c for c in sorted(set(chains[pool].tolist()))
+                  if len(self.residues(pool, chains, seq_ids, c))
+                  > MIN_OWN_CONTEXT]
+        if not usable:
+            return empty, (f"{self.name}(spatial,multi): no chain with room "
+                           f"for context")
+        seed_chain = usable[int(rng.integers(len(usable)))]
+        order, cents = self.centroids(atom_array, pool, chains, seq_ids,
+                                      seed_chain)
+        if not len(order):
+            return empty, f"{self.name}(spatial,multi): no seed"
+        seed = self._seed(rng, atom_array, pool, chains, seq_ids, seed_chain,
+                          order, eligible)
+        centre = cents[seed]
+
+        ch, nums, all_cents = self.centroids_all(atom_array, pool, chains,
+                                                 seq_ids)
+        d = np.linalg.norm(all_cents - centre, axis=-1)
+        take = int((d <= self.radius).sum())        # >= 1: the seed itself
+        take = min(take, int(self.span_max))        # the config's ceiling
+        take = max(1, min(take, len(nums)))
+        picked = np.argsort(d)[:take]
+
+        # Per-chain context floor, farthest-first.
+        keep: dict[str, list[int]] = {}
+        for idx in picked:                          # already nearest-first
+            c = ch[idx]
+            room = (len(self.residues(pool, chains, seq_ids, c))
+                    - MIN_OWN_CONTEXT)
+            if room <= 0:
+                continue
+            if len(keep.setdefault(c, [])) < room:
+                keep[c].append(int(nums[idx]))
+        if not keep:
+            return empty, (f"{self.name}(spatial,multi): every chain at its "
+                           f"context floor")
+        mask = empty.copy()
+        for c, ns in keep.items():
+            mask |= pool & (chains == c) & np.isin(seq_ids, ns)
+        spread = ", ".join(f"{c}:{len(ns)}" for c, ns in sorted(keep.items()))
+        n_res = sum(len(ns) for ns in keep.values())
+        return mask, (f"{self.name}(spatial,multi) seeded on {seed_chain}: "
+                      f"{n_res} residues within {self.radius:g} A over "
+                      f"{len(keep)} chain(s) [{spread}] (cap {self.span_max})")
+
+
+class InterfaceRegion(DesignShape):
+    """The part of one SIDE of a protein-protein interface, redesigned.
+
+    BoltzGen's ``select_protein_intefaces``
+    (`data/select/protein.py:787`), ported. It replaced `MultiSpan`, which
+    drew 2-5 disjoint spans with no reason to prefer one place over
+    another -- a task nothing in the reference implementations asks for,
+    and the shape whose scattered masks broke ContiguousCropping.
+
+    THE ALGORITHM, and why each step is what it is:
+
+    1. Split the protein chains into a REDESIGN side (a uniform 1..n-1 of
+       them) and a TARGET side (everything else, ligands included). This
+       is why the shape needs two protein chains and says so in
+       `realisable` -- BoltzGen asserts the same thing.
+    2. Rank the redesign side's residues by distance to the target side.
+    3. Design a UNIFORM count of the nearest, 1..all of them.
+
+    Step 3 is the part that looks wrong and is not. The count is drawn
+    uniformly over the whole redesign side, so the task ranges from one
+    contact residue to the entire interface-bearing chain -- the same
+    uniform sizing BoltzGen uses everywhere (`num_crop`,
+    `num_selected`). A fixed size would teach one scale of interface.
+
+    DISTINCT FROM `interface_bias`, which only moves another shape's
+    region onto a contact. Here the interface IS the region, ordered by
+    proximity to the partner, which is what makes it a redesign task for
+    a binding surface rather than a span that happens to touch one.
     """
 
-    name = "multi"
+    name = "interface"
+    #: Two PROTEIN chains, not "a partner": the target side is the rest of
+    #: the protein, so a lone chain beside a ligand cannot be split.
+    realisable = ("multi_prot", "multi_prot+partner")
 
-    def __init__(self, n_min: int = 2, n_max: int = 4, **kw):
+    def __init__(self, noise_std: float = 1.0, **kw):
         super().__init__(**kw)
-        self.n_min = max(1, int(n_min))
-        self.n_max = max(self.n_min, int(n_max))
+        #: Jitter on the distances before ranking -- BoltzGen's
+        #: ``distance_noise_std`` (boltzgen.yaml:188). A hard ranking is a
+        #: rule the model can learn exactly, which teaches it the cutoff
+        #: rather than the interface. Same argument as the epitope marks.
+        self.noise_std = float(noise_std)
 
     def select(self, rng, atom_array, eligible):
-        # `self.radius`, not `self.span_min`: under `spatial` this number
-        # is a distance and the int cast would silently round it.
-        one = SingleSpan(span_min=self.radius, span_max=self.span_max,
-                         spatial=self.spatial,
-                         interface_bias=self.interface_bias,
-                         interface_cutoff=self.interface_cutoff)
-        remaining = np.asarray(eligible, dtype=bool).copy()
-        _p, chains, seq_ids, _k = designable(atom_array, remaining)
-        want = int(rng.integers(self.n_min, self.n_max + 1))
-        total = np.zeros(len(remaining), dtype=bool)
-        notes: list[str] = []
-        for _ in range(max(1, want)):
-            mask, note = one.select(rng, atom_array, remaining)
-            if not mask.any():
+        pool, chains, seq_ids, keys = designable(atom_array, eligible)
+        if not pool.any():
+            return np.zeros(len(pool), dtype=bool), "interface: nothing designable"
+        sides = sorted(set(chains[pool].tolist()))
+        if len(sides) < 2:
+            return (np.zeros(len(pool), dtype=bool),
+                    "interface: needs two designable protein chains")
+
+        # 1..n-1 chains on the redesign side, so the target side is never
+        # empty. `rng.choice` without replacement, as BoltzGen does.
+        n_pick = int(rng.integers(1, len(sides)))
+        picked = set(np.asarray(sides, dtype=object)[
+            rng.choice(len(sides), size=n_pick, replace=False)].tolist())
+
+        redesign = pool & np.isin(chains, list(picked))
+        # The target side is every atom NOT on a redesign chain, ligands
+        # and nucleic acids included -- `tokens[~isin(asym_id, select_ids)]`
+        # in the original. Restricted to real, resolved atoms: an
+        # unresolved one sits at the origin and would drag the whole
+        # ranking toward it.
+        target = ~np.isin(chains, list(picked))
+        cats = set(atom_array.get_annotation_categories())
+        if "is_resolved" in cats:
+            target &= np.asarray(atom_array.is_resolved).astype(bool)
+        if "mol_type" in cats:
+            target &= np.asarray(atom_array.mol_type).astype(str) != "water"
+        if not redesign.any() or not target.any():
+            return (np.zeros(len(pool), dtype=bool),
+                    "interface: one side is empty")
+
+        order, dist = self._rank(rng, atom_array, redesign, target,
+                                 chains, seq_ids)
+        if not len(order):
+            return np.zeros(len(pool), dtype=bool), "interface: nothing to rank"
+        take = int(rng.integers(1, len(order) + 1))
+
+        # Walk the ranking and take each seed WITH ITS WINDOW, stopping once
+        # `take` residues are held. Dilating afterwards instead would blow
+        # past the draw by a factor of `window` and make the uniform sizing
+        # a lie; this keeps the count the draw asked for and spends it on
+        # whole runs rather than on scattered singletons. It is BoltzGen's
+        # accumulate-until-`max_tokens` loop (`crop/multimer.py:404-421`).
+        pool_keys = {f"{c}:{s}" for c, s in zip(chains[redesign],
+                                                seq_ids[redesign])}
+        chosen: set[str] = set()
+        for key in order.tolist():
+            if len(chosen) >= take:
                 break
-            total |= mask
-            # Retire the region AND a gap either side, on its own chain,
-            # so the next draw cannot land adjacent and merge with it.
-            for chain in np.unique(chains[mask]):
-                on = chains == chain
-                got = seq_ids[mask & on]
-                remaining &= ~(on & (seq_ids >= got.min() - SPAN_GAP)
-                               & (seq_ids <= got.max() + SPAN_GAP))
-            notes.append(note)
-        if not total.any():
-            return total, "multi: none drawn"
-        return total, f"multi x{len(notes)}: " + "; ".join(notes)
+            chosen |= self.dilate([key], pool_keys)
+        mask = redesign & np.array(
+            [f"{c}:{s}" in chosen for c, s in zip(chains, seq_ids)], dtype=bool)
+        if not mask.any():
+            return np.zeros(len(pool), dtype=bool), "interface: nothing selected"
+        grown = "" if self.window <= 1 else f", window {self.window}"
+        return mask, (f"{self.name}: {len(picked)} of {len(sides)} chains, "
+                      f"{len(chosen)} of {len(order)} residues nearest the "
+                      f"partner{grown}")
+
+    def _rank(self, rng, atom_array, redesign, target, chains, seq_ids):
+        """Redesign-side residue keys, nearest the target side first.
+
+        Distance is residue-centroid to nearest TARGET ATOM, not centroid
+        to centroid: a long side chain reaching across the interface is a
+        contact, and a centroid-only measure would rank its residue by
+        where its backbone sits instead.
+        """
+        from scipy.spatial import cKDTree
+
+        coord = np.asarray(atom_array.coord, dtype=float)
+        tree = cKDTree(coord[target])
+        keys, cents = [], []
+        for chain in sorted(set(chains[redesign].tolist())):
+            on = redesign & (chains == chain)
+            for num in sorted(set(seq_ids[on].tolist())):
+                keys.append(f"{chain}:{num}")
+                cents.append(coord[on & (seq_ids == num)].mean(axis=0))
+        if not keys:
+            return np.array([], dtype=object), np.array([])
+        d, _ = tree.query(np.stack(cents), k=1)
+        if self.noise_std > 0.0:
+            d = d + rng.normal(0.0, self.noise_std, size=len(d))
+        idx = np.argsort(d)
+        return np.asarray(keys, dtype=object)[idx], d[idx]
+
+
+class NonProtInterface(InterfaceRegion):
+    """The protein surface that wraps a LIGAND or a NUCLEIC ACID.
+
+    BoltzGen's ``select_nonprot_interface``
+    (`data/select/protein.py:749`), ported. Structurally it is
+    `InterfaceRegion` with the target side swapped: the same
+    distance-ordered walk, the same noisy ranking, the same uniform
+    count -- which is why it subclasses rather than copies, and why
+    :meth:`_rank` is shared.
+
+    WHAT CHANGES, and it is only the two sides:
+
+    1. The REDESIGN side is EVERY standard protein residue, not a subset
+       of the chains. There is no split to make: the target is not
+       protein, so no protein has to be held back to be the partner.
+    2. The TARGET side is a uniform 1..n of the NON-PROTEIN chains --
+       ligands and nucleic acids. BoltzGen takes `tokens[~prot_mask]` and
+       picks `random.choice(arange(1, len+1))` of those chains, so a
+       structure with three ligands sometimes designs around one of them
+       and sometimes around all three.
+
+    WHY IT IS WORTH HAVING, on our corpus specifically: 73.0% of the
+    protenix training index is protein PLUS something non-protein (58.2%
+    a ligand, 6.9% a nucleic acid), and 25.9% of the rows that survive
+    the ions exclusion are `intra_ligand`. Every other shape treats all
+    of that as context it may not touch. This is the only one that aims
+    at it, and it is the largest single gap between our mix and
+    BoltzGen's -- they weight it 0.2 on `1prot_>0nonprot`.
+
+    NOT the epitope channel (`mol/design/epitope_channel.py`), which
+    MARKS a binding site on the partner and erases nothing. Here the
+    binding site IS what gets designed.
+    """
+
+    name = "nonprot_interface"
+    #: Needs a non-protein chain to aim at. Both compositions that have
+    #: one -- which is what the `composition()` 2x2 is for.
+    realisable = ("prot+partner", "multi_prot+partner")
+
+    def select(self, rng, atom_array, eligible):
+        pool, chains, seq_ids, keys = designable(atom_array, eligible)
+        empty = np.zeros(len(pool), dtype=bool)
+        if not pool.any():
+            return empty, f"{self.name}: nothing designable"
+
+        cats = set(atom_array.get_annotation_categories())
+        if "mol_type" not in cats:
+            return empty, f"{self.name}: no mol_type to find a target with"
+        mol = np.asarray(atom_array.mol_type).astype(str)
+        real = mol != "water"
+        if "is_resolved" in cats:
+            # An unresolved atom sits at the origin and would drag the
+            # whole ranking toward it -- same guard as `interface`.
+            real &= np.asarray(atom_array.is_resolved).astype(bool)
+        nonprot = real & (mol != "protein")
+        if not nonprot.any():
+            return empty, f"{self.name}: no non-protein chain to aim at"
+
+        # A UNIFORM 1..n OF THE NON-PROTEIN CHAINS, not all of them:
+        # BoltzGen draws the count, so a structure with several ligands
+        # teaches both "design around this one" and "design around all".
+        tgt_chains = sorted(set(chains[nonprot].tolist()))
+        n_pick = int(rng.integers(1, len(tgt_chains) + 1))
+        picked = set(np.asarray(tgt_chains, dtype=object)[
+            rng.choice(len(tgt_chains), size=n_pick, replace=False)].tolist())
+        target = nonprot & np.isin(chains, list(picked))
+        if not target.any():
+            return empty, f"{self.name}: target side is empty"
+
+        # The redesign side is the WHOLE protein -- no chain is held back,
+        # because the partner is not protein.
+        order, _d = self._rank(rng, atom_array, pool, target, chains, seq_ids)
+        if not len(order):
+            return empty, f"{self.name}: nothing to rank"
+        take = int(rng.integers(1, len(order) + 1))
+        chosen = set(order[:take].tolist())
+        mask = pool & np.array(
+            [f"{c}:{s}" in chosen for c, s in zip(chains, seq_ids)], dtype=bool)
+        if not mask.any():
+            return empty, f"{self.name}: nothing selected"
+        return mask, (f"{self.name}: {n_pick} of {len(tgt_chains)} non-protein "
+                      f"chain(s), {take} of {len(order)} residues nearest them")
 
 
 class WholeChain(DesignShape):
@@ -489,7 +922,7 @@ class WholeChain(DesignShape):
     """
 
     name = "chain"
-    realisable = ("prot+partner", "multi_prot")
+    realisable = ("prot+partner", "multi_prot", "multi_prot+partner")
 
     def select(self, rng, atom_array, eligible):
         pool, chains, _s, keys = designable(atom_array, eligible)
@@ -598,7 +1031,8 @@ class CdrLoops(DesignShape):
 #: adding a shape is one entry plus one config line.
 SHAPES: dict[str, type] = {
     "single": SingleSpan,
-    "multi": MultiSpan,
+    "interface": InterfaceRegion,
+    "nonprot_interface": NonProtInterface,
     "chain": WholeChain,
     "scaffold": Scaffold,
 }
@@ -618,7 +1052,10 @@ def build_shapes(design: Any) -> list[DesignShape]:
 
     defaults = {
         "single": dict(weight=0.3, span_min=5, span_max=30),
-        "multi": dict(weight=0.3, span_min=5, span_max=30, n_min=2, n_max=4),
+        # Size is a uniform draw over the redesign side, so no span knobs.
+        "interface": dict(weight=0.3, noise_std=1.0, window=8),
+        # Ships at 0.0: it is a new task, and no run has drawn it yet.
+        "nonprot_interface": dict(weight=0.0, noise_std=1.0, window=8),
         "chain": dict(weight=0.4),
         # Scaffold's weight is NOT the 0.0 it shipped as. BoltzGen draws
         # it as the single most likely task on a monomer -- 0.5 against
@@ -638,11 +1075,32 @@ def build_shapes(design: Any) -> list[DesignShape]:
     specs = gen.get("shape") or {}
     if hasattr(specs, "to_dict"):
         specs = specs.to_dict()
+    # A config that names no shapes still gets the registry's four, at
+    # their default weights. `GenerateTask` builds from `build_shapes({})`
+    # when it is handed no shapes, and that path must keep meaning "the
+    # shipped mix" rather than "design nothing".
+    if not specs:
+        specs = {k: {"kind": k} for k in SHAPES}
 
     out = []
-    for key, cls in SHAPES.items():
-        base = dict(defaults[key])
-        if key != "scaffold":
+    # ITERATES THE CONFIG, NOT THE REGISTRY. That is the whole change:
+    # keying the block by kind meant one instance per kind per run, so a
+    # run could hold a spatial `single` OR a sequence one, never both at
+    # their own weights -- and those are different tasks wearing one name.
+    # Now the KEY IS A FREE NAME and `kind` picks the class, so an
+    # experiment declares as many maskers as it wants.
+    #
+    # ORDER IS THE CONFIG'S, not sorted: the shape draw in
+    # `GenerateTask.region` walks a cumulative weight vector, so the order
+    # decides which shape a given random number selects. Config order is
+    # stable across processes (dicts preserve insertion order) and is the
+    # order a reader sees. Reordering the block reorders the draw -- runs
+    # are not bit-comparable across such an edit, the task distribution is.
+    for key in specs:
+        spec = specs[key]
+        kind = kind_of(spec, key)
+        base = dict(defaults[kind])
+        if kind != "scaffold":
             base.update(flat)
-        out.append(cls(**spec_of(specs.get(key), **base, **shared)))
+        out.append(SHAPES[kind](name=key, **spec_of(spec, **base, **shared)))
     return out

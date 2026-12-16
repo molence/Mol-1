@@ -60,6 +60,25 @@ def line_of_tokens(n=20, n_chains=1):
     return tokens, chain_id, distance, mask, torch.arange(n)
 
 
+def _enable_abselector(design: dict) -> dict:
+    """Turn design on and NAME THE MODE.
+
+    These fixtures used to rely on `abselector.enable` shipping True. It
+    does not any more (`mol/config/data.py`), and `DesignConfig.validate`
+    refuses design-on-with-no-mode rather than guessing one -- by design,
+    so a run's recorded config always shows what it trained. Saying the
+    mode here makes the fixture independent of whatever the shipped
+    default happens to be.
+    """
+    design = dict(design)
+    design["enable"] = True
+    modes = {k: dict(v) for k, v in (design.get("task_mode") or {}).items()}
+    for name, spec in modes.items():
+        spec["enable"] = (name == "abselector")
+    design["task_mode"] = modes
+    return design
+
+
 class TestSpatialInclusion(unittest.TestCase):
     def _crop(self, task=None, crop_size=5, seed=0, n=20):
         tokens, chain_id, distance, mask, in_ref = line_of_tokens(n)
@@ -211,7 +230,7 @@ class TestEndToEnd(unittest.TestCase):
         cfg = parse_configs({**_copy.deepcopy(base_configs),
                              **{"data": _copy.deepcopy(data_configs)}},
                             arg_str="", fill_required_with_null=True)
-        design = dict(cfg.data.design.to_dict()); design["enable"] = True
+        design = _enable_abselector(cfg.data.design.to_dict())
         seed = 42
         dataset = BaseSingleDataset(
             mmcif_dir=str(DEMO), bioassembly_dict_dir=str(DEMO / "bioassembly"),
@@ -271,7 +290,7 @@ class TestEndToEnd(unittest.TestCase):
                              **{"data": _copy.deepcopy(data_configs)}},
                             arg_str="", fill_required_with_null=True)
         design = dict(cfg.data.design.to_dict())
-        design["enable"] = True
+        design = _enable_abselector(design)
         # Force a mark on every sample, so "no mark anywhere" is a failure
         # rather than the 70% the shipped schedule would legitimately give.
         design.update(specify_binding=1.0, specify_not_binding=0.0,
@@ -335,7 +354,7 @@ class TestEndToEnd(unittest.TestCase):
             # the moment the default moved. It did, to 512, where the
             # premise is false because both fit.
             design = dict(cfg.data.design.to_dict())
-            design["enable"] = True
+            design = _enable_abselector(design)
             design["crop_mode"] = crop_mode
             design.update(specify_binding=1.0, specify_not_binding=0.0,
                           specify_binding_not_binding=0.0, specify_none=0.0)
@@ -390,7 +409,7 @@ class TestEndToEnd(unittest.TestCase):
                              **{"data": _copy.deepcopy(data_configs)}},
                             arg_str="", fill_required_with_null=True)
         design = dict(cfg.data.design.to_dict())
-        design["enable"] = True
+        design = _enable_abselector(design)
         design["crop_mode"] = "epitope"      # plausible, and not a mode
         dataset = BaseSingleDataset(
             mmcif_dir=str(DEMO), bioassembly_dict_dir=str(DEMO / "bioassembly"),
@@ -417,7 +436,7 @@ class TestEndToEnd(unittest.TestCase):
         cfg = parse_configs({**_copy.deepcopy(base_configs),
                              **{"data": _copy.deepcopy(data_configs)}},
                             arg_str="", fill_required_with_null=True)
-        design = dict(cfg.data.design.to_dict()); design["enable"] = True
+        design = _enable_abselector(cfg.data.design.to_dict())
         dataset = BaseSingleDataset(
             mmcif_dir=str(DEMO), bioassembly_dict_dir=str(DEMO / "bioassembly"),
             indices_fpath=str(DEMO / "indices.csv"),
@@ -1103,3 +1122,91 @@ class TestGeneratePinsTheCropMode:
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestContiguousCroppingGate(unittest.TestCase):
+    """ContiguousCropping keeps ONE INTERVAL PER CHAIN.
+
+    What it must afford is the sum of those interval WIDTHS, not the task's
+    token COUNT -- and the crop guarantee in `cropping.py` asserts on the
+    count. The two disagree exactly when the task is sparse. xid 529 raised
+    "ContiguousCropping dropped 25 of 346 resolved task tokens that fit in a
+    crop of 384" on a scaffold sample whose 346 tokens were spread over an
+    interval wider than 384: they fit, but not contiguously.
+    """
+
+    @staticmethod
+    def _cropper(mask, n_token=500, crop_size=384, chains=None):
+        """A DesignCropper with only the fields the gate reads."""
+        from mol.design.cropper import GenerateCropper
+        import types
+        c = GenerateCropper.__new__(GenerateCropper)
+        c.task_token_mask = np.asarray(mask, dtype=bool)
+        c.crop_size = crop_size
+        chains = (np.zeros(n_token, dtype=int) if chains is None
+                  else np.asarray(chains))
+        c.atom_array = types.SimpleNamespace(asym_id_int=chains)
+        c.token_array = types.SimpleNamespace(
+            get_annotation=lambda _k: np.arange(n_token))
+        return c
+
+    def test_a_dense_run_inside_the_budget_keeps_contiguous(self):
+        mask = np.zeros(500, dtype=bool)
+        mask[100:300] = True                      # 200 tokens, width 200
+        c = self._cropper(mask)
+        self.assertTrue(c.contiguous_can_serve())
+        self.assertEqual(c.prefer_method("ContiguousCropping"),
+                         "ContiguousCropping")
+
+    def test_a_sparse_task_whose_WIDTH_exceeds_the_crop_is_moved(self):
+        """The xid 529 case: few tokens, spread too wide to be covered."""
+        mask = np.zeros(500, dtype=bool)
+        mask[0:450:2] = True                      # 225 tokens, width 449
+        c = self._cropper(mask, crop_size=384)
+        self.assertLess(int(mask.sum()), 384, "token COUNT fits the crop")
+        self.assertFalse(c.task_fits_contiguously(), "but its WIDTH does not")
+        self.assertEqual(c.prefer_method("ContiguousCropping"),
+                         "SpatialCropping")
+
+    def test_a_dense_run_WIDER_than_the_crop_is_also_moved(self):
+        mask = np.zeros(500, dtype=bool)
+        mask[0:400] = True                        # 400 tokens, width 400
+        c = self._cropper(mask, crop_size=384)
+        self.assertTrue(c.task_is_one_run())
+        self.assertFalse(c.contiguous_can_serve())
+
+    def test_widths_are_summed_across_chains(self):
+        """Two chains each needing an interval need both intervals."""
+        chains = np.zeros(500, dtype=int); chains[250:] = 1
+        mask = np.zeros(500, dtype=bool)
+        mask[0:200] = True                        # chain 0, width 200
+        mask[250:450] = True                      # chain 1, width 200
+        c = self._cropper(mask, crop_size=384, chains=chains)
+        self.assertFalse(c.task_fits_contiguously(), "400 > 384")
+        c2 = self._cropper(mask, crop_size=512, chains=chains)
+        self.assertTrue(c2.task_fits_contiguously())
+
+    def test_no_task_mask_is_still_allowed(self):
+        c = self._cropper(np.zeros(10, dtype=bool), n_token=10)
+        c.task_token_mask = None
+        self.assertTrue(c.contiguous_can_serve())
+
+
+class TestChainPermutationMissingEntity(unittest.TestCase):
+    """An entity in the LABEL need not exist in the cropped PREDICTION.
+
+    `find_anchor_asym_chain_in_predictions` iterates entities from
+    `label_full_dict` (the whole deposited structure) and indexes them into
+    the prediction's map. A crop that left no room for a chain drops its
+    entity, and `[ent]` raised `KeyError: 0` -- caught upstream by a broad
+    `except Exception`, so the symptom was not a crash but a SILENT fall
+    back to the unpermuted label, on exactly the symmetric multimers that
+    need the correction.
+    """
+
+    def test_the_lookup_tolerates_an_entity_absent_from_the_prediction(self):
+        import inspect
+        from mol.utils.permutation.chain_permutation import heuristic
+        src = inspect.getsource(heuristic.MultiChainPermutation
+                                .find_anchor_asym_chain_in_predictions)
+        self.assertIn('pred_token_dict["entity_to_asym"].get(ent, [])', src)
+        self.assertNotIn('pred_token_dict["entity_to_asym"][ent]', src)

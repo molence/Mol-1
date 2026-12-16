@@ -453,8 +453,13 @@ class TestPreflight(unittest.TestCase):
         """The config this ships with must survive its own preflight."""
         from mol.config.data import data_configs
 
-        check_config(self._config(
-            data={"design": dict(data_configs["design"], enable=True)}))
+        # `enable=True` plus a NAMED mode is what a real run sends: no mode
+        # ships enabled, and design-on-with-no-mode is refused by design so
+        # that a run's recorded config always shows what it trained.
+        design = dict(data_configs["design"], enable=True)
+        design["task_mode"] = {k: {**v, "enable": k == "abselector"}
+                               for k, v in design["task_mode"].items()}
+        check_config(self._config(data={"design": design}))
 
 
 class TestSubmitTime(unittest.TestCase):
@@ -462,7 +467,13 @@ class TestSubmitTime(unittest.TestCase):
 
     @staticmethod
     def _check(flags):
+        """`check_design_consistency` reads the SHIPPED default when a mode
+        flag is absent, and no mode ships enabled any more -- so a flags
+        dict that says nothing about the mode is refused before it reaches
+        what these tests are actually about. Naming the mode here keeps
+        each test on its own subject."""
         from mol.launch.sft import LaunchConfigError, check_design_consistency
+        flags = {"data.design.task_mode.abselector.enable": "true", **flags}
         return check_design_consistency, LaunchConfigError, flags
 
     def test_a_partial_override_is_refused(self):

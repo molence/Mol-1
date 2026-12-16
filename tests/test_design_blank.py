@@ -965,7 +965,7 @@ class TestGenerateMode(unittest.TestCase):
             for seed in range(20):
                 r = blank_sample(long_chain(), rng(seed), ONLY_FOLD,
                                  task_mode="generate",
-                         shape_specs={"single": 1.0, "multi": 0.0,
+                         shape_specs={"single": 1.0, "interface": 0.0,
                                       "chain": 0.0, "scaffold": 0.0},
                                  full_fold_design_rate=1.0,
                                  full_fold_span_min=lo, full_fold_span_max=hi)
@@ -999,7 +999,7 @@ class TestGenerateMode(unittest.TestCase):
         r = blank_sample(system, rng(3), ONLY_FOLD, task_mode="generate",
                          full_fold_design_rate=1.0, mask_full_prob=1.0,
                          full_fold_span_min=5, full_fold_span_max=10,
-                         shape_specs={"single": 1, "multi": 0, "chain": 0,
+                         shape_specs={"single": 1, "interface": 0, "chain": 0,
                                       "scaffold": 0})
         array = system["atom_array"]
         designed = np.asarray(array.res_name).astype(str) == BLANK_RESNAME
@@ -1224,7 +1224,7 @@ GEN = dict(task_mode="generate", full_fold_design_rate=1.0,
            # shape is pinned. With the default 30/30/40 mix most samples
            # would be a whole chain or several spans and the interface
            # bias would have nothing single-span to bias.
-           shape_specs={"single": 1.0, "multi": 0.0, "chain": 0.0,
+           shape_specs={"single": 1.0, "interface": 0.0, "chain": 0.0,
                         "scaffold": 0.0})
 
 

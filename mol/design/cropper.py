@@ -336,9 +336,31 @@ class DesignCropper(CropData):
         method for 14 of 40 rows that had no design task at all, because
         dropping an option re-rolls the weighted choice.
         """
-        if method == "ContiguousCropping" and not self.task_is_one_run():
+        if method == "ContiguousCropping" and not self.contiguous_can_serve():
             return "SpatialCropping"
         return method
+
+    def contiguous_can_serve(self) -> bool:
+        """Can ContiguousCropping actually deliver this task?
+
+        TWO questions, because the method makes one promise and the crop
+        guarantee asserts a different one.
+
+        ContiguousCropping keeps ONE INTERVAL PER CHAIN -- it takes the
+        (min, max) of the task tokens on a chain and a window around it.
+        So what it must afford is the sum of those interval WIDTHS, not
+        the task's token COUNT. The guarantee in `cropping.py` asserts on
+        the count ("n_task <= crop_size"), and the two disagree exactly
+        when the task is sparse: xid 529 raised "dropped 25 of 346
+        resolved task tokens that fit in a crop of 384" on a scaffold
+        sample whose 346 tokens were spread over an interval wider than
+        384. They fit; they do not fit CONTIGUOUSLY.
+
+        Checking width here, rather than relaxing the assertion, keeps the
+        guarantee as strong as it was -- it caught this -- and moves the
+        sample to a method that can honour it.
+        """
+        return self.task_is_one_run() and self.task_fits_contiguously()
 
     def task_is_one_run(self) -> bool:
         """Is the task one contiguous run on one chain?
@@ -356,6 +378,35 @@ class DesignCropper(CropData):
         if len(np.unique(chains[idx])) > 1:
             return False
         return int(idx[-1] - idx[0] + 1) == len(idx)
+
+    def task_fits_contiguously(self) -> bool:
+        """Do the task's per-chain INTERVALS fit the crop budget?
+
+        `get_continues_crop_index` reserves `hi - lo + 1` per task chain
+        and allots the rest in shuffled order, so a task needs the SUM of
+        its interval widths, not its token count. A sparse task on a chain
+        longer than the crop cannot be served however few tokens it has.
+        """
+        if self.task_token_mask is None:
+            return True
+        mask = np.asarray(self.task_token_mask, dtype=bool)
+        idx = np.flatnonzero(mask)
+        if len(idx) == 0:
+            return True
+        # `getattr`, because the gate is also reachable from a cropper built
+        # without a budget -- the base class sets `crop_size` in __init__,
+        # but the contiguity half of this check never needed it and tests
+        # construct the object directly. No budget means nothing to exceed.
+        crop_size = getattr(self, "crop_size", None)
+        if not crop_size:
+            return True
+        chains = np.asarray(self.atom_array.asym_id_int[
+            self.token_array.get_annotation("centre_atom_index")])
+        width = 0
+        for chain in np.unique(chains[idx]):
+            on = idx[chains[idx] == chain]
+            width += int(on[-1] - on[0] + 1)
+        return width <= int(crop_size)
 
     def refine_selection(self, selected, chain_id, resolved, uid=None):
         return enforce_crop_coherence(

@@ -604,10 +604,24 @@ class MultiChainPermutation(object):
             ):
                 valid_entities.append(ent)
 
+        # `.get(ent, [])` and not `[ent]`: the entities come from the LABEL
+        # (`label_full_dict`, the whole deposited structure) while the asyms
+        # come from the PREDICTION (the cropped sample), so the two key sets
+        # are not the same. A crop that leaves no room for a chain drops its
+        # entity from the prediction entirely, and indexing raised
+        # `KeyError: 0` -- caught upstream by the broad `except Exception` in
+        # `chain_permutation/__init__.py`, which logs it and falls back to
+        # the UNPERMUTED label. So the symptom was not a crash but a silent
+        # loss of the correction, on exactly the symmetric multimers that
+        # need it. Seen in xid 529, where the design window was 346 tokens
+        # of a 384 crop and whole entities were cropped away.
+        #
+        # Skipping is the right semantics rather than a patch: an entity
+        # with no chain in the prediction has nothing to permute.
         valid_entity_asym = [
             (ent, asym.item())
             for ent in valid_entities
-            for asym in self.pred_token_dict["entity_to_asym"][ent]
+            for asym in self.pred_token_dict["entity_to_asym"].get(ent, [])
             if asym.item() in valid_asyms
         ]
 

@@ -2968,6 +2968,267 @@ Correction to an earlier note in this file: `design_neighborhood_sizes:
 (`data/select/protein.py:668`) -- so BoltzGen's regions vary from a few
 residues to a whole chain.
 
+### BoltzGen task composition on protenix, and what we cannot express (2026-12-15)
+
+Command: `launch_boltzgen_mix.sh`. Dry-run clean as xid 527.
+
+**The mapping.** BoltzGen keys its task table on composition
+(`data/const.py:3273-3300`); we carry one weight per shape and let
+`realisable` do the rest, so the match is approximate by construction.
+Weights chosen so the renormalised mix lands near theirs:
+
+| composition | BoltzGen (renormalised over designing samples) | ours |
+|---|---|---|
+| monomer | scaffold 55.6%, motif 33.3%, standard_prot 11.1% | scaffold 57.1%, single 42.9% |
+| >1 prot | protein_chains 42.1%, scaffold 21.1%, motif 15.8%, standard_prot 10.5%, interfaces 10.5% | chain 58.8%, scaffold 23.5%, single 17.6% |
+
+`design_rate=0.9` stands in for `select_none` (0.05-0.1 per composition).
+`spatial=false` on single and scaffold, because BoltzGen's regions are
+built from contiguous sequence WINDOWS; our spatial path returns a bare
+set of residues and shatters the region (measured below). Sequence is the
+closer approximation until the window dilation lands.
+
+**MEASURED: our spatial regions are shattered.** Contiguous designed runs
+over 150 samples on 8 protenix structures:
+
+| shape | draws | pieces med | p90 | max | designed tokens med |
+|---|---|---|---|---|---|
+| single | 21 | 6 | 8 | 10 | 10 |
+| multi | 36 | 10 | 14 | 18 | 27 |
+| scaffold | 56 | 10 | 27 | 40 | 80 |
+| chain | 37 | 4 | 34 | 50 | 106 |
+
+`single` puts 10 designed residues in 6 pieces -- under two residues per
+fragment. That is a scatter, not a region, and it is the leading
+explanation for xid 519's high `rmsd_designed` (median 8.86, max 49.4)
+against xid 496. NOTE xid 496 is NOT a valid comparison regardless: it
+loaded its OWN `checkpoints/499.pt` (500 steps already trained) and
+predates the shapes module entirely (flat `full_fold_span_min/max 5/30`,
+one contiguous span).
+
+### Missing tasks and features, against BoltzGen's selector
+
+Ranked by what they would change. Source:
+`/mnt/user_storage/Projects/boltzgen/src/boltzgen/data/select/protein.py`.
+
+1. **Neighbourhood-window dilation** -- each residue their distance-ordered
+   walk accepts drags in a contiguous window of `neighborhood_size`
+   residues (2-18, sampled per sample, `crop/multimer.py:368-401`). Their
+   region is compact in space AND made of runs; ours is a bare set. This
+   is the cause of the shattering table above and the highest-value item
+   on this list.
+2. **`select_nonprot_interface` -- pocket design** (`protein.py:750`).
+   Pick 1..N non-protein chains, rank protein tokens by NOISY distance to
+   them, design a random count of the nearest. Weighted **0.2** on
+   `1prot_>0nonprot`. We have no shape for this at all, and protenix is
+   full of ligands. Probably the biggest missing TASK.
+3. **`select_protein_intefaces` -- interface design** (`protein.py:787`).
+   Pick a subset of chains, rank their tokens by noisy distance to the
+   REST, design a random count. Weighted 0.1. Our `interface_bias` only
+   biases where an existing shape lands; nothing designs the interface
+   itself.
+4. **`select_standard_prot` designs EVERY protein chain at once**
+   (`protein.py:743`), ours designs exactly one. Weighted 0.1 everywhere.
+5. **Whole-chain design on a MONOMER.** Their `select_standard_prot` runs
+   on a monomer -- full inverse folding with no context. Our
+   `WholeChain.realisable = ("prot+partner", "multi_prot")` excludes
+   monomers by construction, so the pure inverse-folding task is
+   unreachable. Deliberate (MIN_OWN_CONTEXT), but it IS a missing task.
+6. **`select_protein_chains` picks a random SUBSET of chains**
+   (`protein.py:772`, `num_selections = random.choice(arange(1, n))`).
+   Ours designs exactly one. Weighted **0.4** -- their largest multimer
+   task.
+7. **Uniform region size.** `num_crop` / `num_selected` are drawn
+   UNIFORMLY over the chain length (`protein.py:668`, `:767`), so regions
+   run from a few residues to a whole chain. Ours are bounded by
+   span_min/span_max. (Correcting an earlier note in this file:
+   `design_neighborhood_sizes [2..18]` is the WINDOW size, not the region
+   size.)
+8. **Distance noise.** `distance_noise_std: 1` (boltzgen.yaml:188) jitters
+   distances before the sort, via `min_token_distances`. Our `ball()`
+   sorts exact centroid distances -- no jitter, so the same seed always
+   yields the same nesting of regions.
+9. **Partial structure conditioning.** `structure_condition_prob: 0.4`
+   with `structure_crops` drawing 2-5 substructures
+   (`protein.py:566`, `substructure_neighborhood_sizes [2..24]`). 40% of
+   their samples are given some substructure coordinates and asked to
+   build the rest. We borrowed the draw loop for `multi` (a DESIGN shape)
+   but have no conditioning use of it.
+10. **Secondary-structure conditioning.** `ss_condition_prob: 0.1`
+    (boltzgen.yaml:190). We have no SS channel.
+11. **Per-composition weights.** Theirs is one weight per
+    (shape, composition); ours one per shape. The table above is the
+    closest our mechanism can get.
+12. **Mixing CDR design with general design.** Their antibody table
+    carries `select_antibody_loops` 0.5 ALONGSIDE scaffold/motif/chains
+    in one table (`const.py:3321`). We refuse two task modes, so an
+    antibody corpus cannot mix CDR design with general design in one run.
+13. **`resect_and_reindex` / variable length** -- see the 2026-12-14 entry;
+    still a feature-pipeline change, still weight 0 in their default table.
+
+Also still open from the PXDesign read (2026-12-14): `hotspot` as an
+UNGATED channel (ours is gated on `has_antibody`, `blank.py:774`), the
+kept-motif distogram as positive conditioning
+(`ConditionTemplateEmbedder`), and deleting `profile` from `s_inputs`
+rather than masking it (`pxdesign/model/embedders.py:111`).
+
+### `multi` replaced by `interface`; three crash fixes (2026-12-15)
+
+Suite: **1346 passed, 16 skipped, 0 failed.**
+
+**`InterfaceRegion` replaces `MultiSpan`** -- BoltzGen's
+`select_protein_intefaces` (`data/select/protein.py:787`) ported. Split the
+protein chains into a redesign side (uniform 1..n-1) and a target side
+(everything else, ligands included), rank the redesign side's residues by
+NOISY distance to the target, design a uniform 1..all of the nearest.
+`noise_std` is their `distance_noise_std` (1.0): a hard ranking is a rule
+the model learns exactly, teaching it the cutoff rather than the interface.
+
+`MultiSpan` is deleted, not deprecated. It drew 2-5 disjoint spans with no
+reason to prefer one place over another -- a task neither reference
+implementation asks for, and the worst offender for the shattered-mask
+problem below.
+
+Measured on 30 multi_prot design_train structures, 150 draws: designed
+residues p10/50/90 = **19/157/426** (max 1339), median 26% of the
+assembly. Draws of <=10 residues are **100% within 5 A of the partner** --
+the ranking works; the median draw is simply much larger than any
+interface, which is the uniform sizing being faithful.
+
+Distinct from `interface_bias`, which only moves ANOTHER shape's region
+onto a contact. Here the interface IS the region.
+
+**Three fixes from xid 529's exceptions.** Both exception types traced to
+one cause: the design window had grown to the size of the crop
+(`mean_window_residues` 334-388 against `train_crop_size` 384).
+
+1. `chain_permutation/heuristic.py:610` -- entities come from the LABEL
+   (`label_full_dict`, the whole structure), asyms from the cropped
+   PREDICTION. A crop that left no room for a chain dropped its entity and
+   `[ent]` raised `KeyError: 0`. Caught upstream by a broad
+   `except Exception`, so the symptom was NOT a crash but a silent fall
+   back to the unpermuted label, on exactly the symmetric multimers that
+   need the correction. Now `.get(ent, [])`.
+2. `DesignCropper.prefer_method` -- ContiguousCropping keeps ONE INTERVAL
+   PER CHAIN, so what it must afford is the sum of interval WIDTHS, while
+   the crop guarantee asserts on the token COUNT. They disagree exactly
+   when the task is sparse, which is what
+   "ContiguousCropping dropped 25 of 346 resolved task tokens that fit in a
+   crop of 384" was: they fit, but not contiguously. New
+   `task_fits_contiguously` gates on width. The guarantee was left as
+   strong as it was -- it caught this.
+3. `max_design_fraction` on the generate block, default **1.0 (off)**.
+   Nothing bounded how much of a chain a shape could take: `Scaffold`
+   keeps a motif and designs the rest, `WholeChain` takes all of it. Every
+   component downstream -- crop budget, chain permutation, the context
+   floor -- assumes a chain has something left. Applied once in
+   `GenerateTask.region` rather than inside each shape, per chain rather
+   than per assembly, and it never empties a task.
+
+**Test-suite fallout, for the record.** 31 failures appeared that were NOT
+caused by these changes: `abselector.enable` was flipped True -> False in
+`mol/config/data.py`, so every fixture that enabled design without naming
+a mode hit the no-default refusal. Fixed by naming the mode in the
+fixtures, which is what a real run does and is robust to whatever ships
+next. One more came from turning protein MSAs on --
+`test_the_shipped_spec_has_msas_and_templates_off` asserted a fact that is
+no longer true and was rewritten.
+
+### MSA was never missing -- the lookup key was wrong (2026-12-15)
+
+**The headline: `design_train` had 100% MSA coverage on disk the whole time.**
+It was never wired up, and every coverage number measured before this entry
+was measuring a bug in the measurement.
+
+`msa_featurizer.py:488` keys the lookup on
+`bioassembly_dict["sequences"][entity_id]` -- the canonical ENTITY sequence
+stored in each bioassembly pickle. Measured on 150 design_train structures:
+
+| key used | unique seqs | hit in protenix index |
+|---|---|---|
+| resolved residues (wrong) | 546 | 196 -- **35.9%** |
+| entity sequences (correct) | 528 | 528 -- **100.0%** |
+
+A string rebuilt from resolved residues drops every disordered loop, which
+antibodies have constantly, so it matches almost nothing. That one mistake
+produced a chain of wrong conclusions: "~5,459 sequences missing", "34.6%
+covered", "850 PDB ids have no MSA", and a whole discussion about
+downloading from the ColabFold server. All void. No downloads are needed.
+
+**Fix:** `**deepcopy(PROTENIX_MSA_TEMPLATE)` added to `design_train`,
+`design_eval` and `design_overfit` in `mol/config/data.py` -- reusing the
+existing constant rather than duplicating six paths. Without it those sets
+fell back to the GLOBAL msa block, whose `prot_msadir_raw_paths` is
+`$MOL_ROOT_DIR/mmcif_msa_template`, a directory that DOES NOT EXIST.
+
+**Verified through the real dataloader:** median MSA depth **1 -> 16,384**.
+
+**The leak changes character with real MSAs.** `profile.argmax == native` at
+designed tokens, measured against `restype_clone` (the pre-blanking copy --
+NOT `restype`, which is already UNK there):
+
+| | single-sequence (before) | real MSAs (after) |
+|---|---|---|
+| `msa_mask=false` | **100%** | **33.6%** |
+| `msa_mask=true` | 0% | **0%** |
+
+So `msa_mask` has gone from load-bearing to defensive: the profile is now a
+genuine conservation signal (median per-position max 0.49-0.55) that agrees
+with the native a third of the time, which is what an MSA is for.
+
+**Templates were never broken.** They return 4 templates per sample, fully
+populated (`template_aatype` (4, 512), `template_distogram`
+(4, 512, 512, 39)). The earlier "0 template rows" was reading
+`template_restype`, a key that does not exist -- `.get()` returned None and
+the probe scored it 0. `hmmsearch.a3m` is present in 100% of 400 sampled
+protenix dirs, kalign is at /usr/bin/kalign, and train-stage
+`max_template_date` is 3000-01-01 so nothing is date-filtered.
+
+**BoltzGen's MSA store, for the record.** `/mnt/shared_storage/datasets/
+boltzgen/msa/` has three parts: `all/` (34G, a3m, two layouts -- A is
+`<PDB>/msa/<chain>/`, B is one level deeper at `<chain>/0/`), `npz/` (101G,
+BoltzGen's packed format -- `sequences`/`deletions`/`residues` arrays, NOT
+a3m, would need a converter), and `query/` (Protenix-style JSONs carrying
+the entity sequence). It contributes 4.9% on top of protenix for this
+corpus and is redundant here; its value is elsewhere.
+
+### Dilation, the audit split, and the restarts (2026-12-15)
+
+Suite: **1386 passed, 16 skipped, 0 failed.**
+
+**Window dilation** (`DesignShape.window` / `dilate`, shipped 8 for
+`interface` and `nonprot_interface`). Measured on 25 multi_prot protenix
+structures, 120 draws per setting:
+
+| window | pieces med | p90 | residues med | residues/piece |
+|---|---|---|---|---|
+| 1 | 13.0 | 20.0 | 48.5 | 3.7 |
+| 4 | 5.0 | 7.1 | 51.0 | 10.2 |
+| **8** | **4.0** | 6.1 | 52.0 | **13.0** |
+| 16 | 2.0 | 4.0 | 54.5 | 27.2 |
+
+Same region size, spent on runs instead of scatter. Dilation happens INSIDE
+the accumulation loop, not after -- dilating afterwards would overshoot the
+uniform draw by a factor of `window` and make the sizing a lie.
+
+**Audit counters split.** `banked_set_exceeds_the_crop` says in its own
+message that it is "a crop-size decision rather than a bug" but was summed
+into `design/violations`; xid 533 logged 490 violations of which 449 of
+1000 samples were that flag. Now `design/budget_flags` carries them and
+`design/violations` stays a bug signal. `DesignAudit.BUDGET_FLAGS`.
+
+**Restarts.** xid 532/533 stopped at steps ~1000 (checkpoints 499.pt and
+999.pt kept) and resubmitted as **534** `design-abselector` and **535**
+`protenix-boltzgen-mix`, with `crop_to_fv=true`,
+`design_epitope_channel.enable=true`, and explicit MSA/template flags.
+
+**A shell trap worth remembering.** A `#` comment placed INSIDE a
+backslash-continuation silently truncates the command -- everything after
+it becomes a separate command -- and `bash -n` passes. Caught before
+submitting; both launch scripts now keep comments above the command and
+were verified by expanding them and counting the flags that actually reach
+the submitter (27 and 32).
+
 ### Success criteria
 
 Status as of 2026-12-11.

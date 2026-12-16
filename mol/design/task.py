@@ -450,12 +450,17 @@ class GenerateTask(DesignTask):
     def __init__(self, design_rate: float = 0.3, span_min: int = 5,
                  span_max: int = 30, interface_bias: float = 0.0,
                  interface_cutoff: float = INTERFACE_CUTOFF,
+                 max_design_fraction: float = 1.0,
                  shapes: Optional[list] = None):
         self.design_rate = float(design_rate)
         self.span_min = int(span_min)
         self.span_max = int(span_max)
         self.interface_bias = float(interface_bias)
         self.interface_cutoff = float(interface_cutoff)
+        #: Largest share of a chain any shape may design. 1.0 = no cap,
+        #: which is what ships -- see `DesignShape.cap_fraction` for the
+        #: measurement that motivated having the knob at all.
+        self.max_design_fraction = float(max_design_fraction)
         # SHAPE OBJECTS, not a weight vector. Each owns its knobs and its
         # feasibility, so adding a shape touches one class and one config
         # entry rather than a constructor, a table and a string switch.
@@ -550,11 +555,22 @@ class GenerateTask(DesignTask):
         # span rather than designing nothing: without it those samples
         # silently become plain folding and the realised design rate sits
         # below the configured one.
-        if not region.any() and shape.name != "single":
+        # BRANCHES ON `kind`, NOT `name`. `name` is a free config key
+        # now, so a sequence masker called `span` is still kind `single`
+        # and must not be re-drawn as a fallback of itself.
+        if not region.any() and shape.kind != "single":
             region, fb = _design_span(rng, atom_array, keep, self.span_min,
                                       self.span_max, self.interface_bias,
                                       self.interface_cutoff)
             note = f"{note} -> fell back to span: {fb}"
+
+        # AFTER the fallback, so a span drawn to rescue an infeasible shape
+        # is capped too, and ONCE for every shape rather than inside each
+        # of them -- a cap a shape could forget to apply is not a cap.
+        region, capped = shape.cap_fraction(region, atom_array, keep,
+                                            self.max_design_fraction)
+        if capped:
+            note = f"{note}; {capped}"
         return region, notes + [f"composition={comp}", f"shape={shape.name}", note]
 
     def crop_masks(self, design, chains, centres, atom_array, has_antibody,
@@ -621,6 +637,8 @@ def task_for(design_configs: Any) -> DesignTask:
             span_min=int(design.active("span_min", 5)),
             span_max=int(design.active("span_max", 30)),
             interface_bias=float(design.active("interface_bias", 0.0)),
+            max_design_fraction=float(
+                design.active("max_design_fraction", 1.0)),
             shapes=build_shapes(design),
         )
     return AbselectorTask()
