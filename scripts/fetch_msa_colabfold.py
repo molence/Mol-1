@@ -2,7 +2,7 @@
 """Fetch unpaired MSAs from the public ColabFold MMseqs2 API, politely.
 
     python3 scripts/fetch_msa_colabfold.py \
-      --json-dir /mnt/shared_storage/mol1/inference_cfg/eval \
+      --json-dir /mnt/shared_storage/mol1/inference/eval_cfg \
       --store    /mnt/shared_storage/datasets/mol1/msa/by_seq \
       --limit 1          # ALWAYS test with 1 first
 

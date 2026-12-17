@@ -3,7 +3,7 @@
 
     python3 scripts/eval_fold.py \\
       --checkpoint .../checkpoints/1999.pt \\
-      --input /mnt/shared_storage/mol1/inference_cfg/eval \\
+      --input /mnt/shared_storage/mol1/inference/eval_cfg \\
       --output-dir /mnt/shared_storage/runs/mol1-sft/00000534_design-abselector
 
     # the whole run has ONE id, so stopping it is one command
@@ -44,10 +44,14 @@ all of them at once would have an autoscaling cluster raise a node apiece.
 
 Output:
 
-    <output_dir>/folding/<step>/structures/<name>_sample_<rank>.cif
-    <output_dir>/folding/<step>/confidence/<name>_summary_confidence_*.json
+    <output_dir>/folding/<step>/<name>/structures/<name>_sample_<rank>.cif
+    <output_dir>/folding/<step>/<name>/confidence/<name>_summary_confidence_*.json
     <output_dir>/folding/<step>/fold_report.json       counts + failures
     <output_dir>/folding/<step>/results.csv            refold_score.py
+
+One directory per complex: a complex is folded by one task, fails on its
+own and is refolded on its own, so it is the unit its outputs are grouped
+by. `9HVW/` holds everything 9HVW produced.
 
 The step comes from the checkpoint filename (`train.py` writes `<step>.pt`),
 so `1999.pt` lands in `folding/1999/` whatever order checkpoints are folded
@@ -161,9 +165,32 @@ def collect_inputs(inputs: list[str]) -> list[Path]:
     return unique
 
 
-def already_folded(structures: Path, name: str) -> bool:
+def complex_dir(out_root: Path, name: str) -> Path:
+    """Where one complex's results live.
+
+    One directory per complex, rather than two flat directories shared by
+    the whole run. A complex is the unit of everything here -- it is folded
+    by one task, it succeeds or fails on its own, and it is refolded on its
+    own -- so it is also the unit its outputs should be grouped by. Flat
+    directories made "what did 9HVW produce?" a filename-prefix search
+    across 665 files.
+    """
+    return out_root / name
+
+
+def published_cifs(out_root: Path) -> list[Path]:
+    """Every structure published under `out_root`, across all complexes.
+
+    `_work` is skipped by name: it is the raw inference dump, it holds CIFs
+    of its own, and counting those would double every total.
+    """
+    return sorted(cif for cif in out_root.glob("*/structures/*.cif")
+                  if not cif.parts[len(out_root.parts)].startswith("_"))
+
+
+def already_folded(out_root: Path, name: str) -> bool:
     """Has this complex already produced a structure?"""
-    return any(structures.glob(f"{name}_sample_*.cif"))
+    return any((complex_dir(out_root, name) / "structures").glob(f"{name}_sample_*.cif"))
 
 
 def fold_one_input(checkpoint: str, input_json: Path, out_root: Path,
@@ -198,21 +225,25 @@ def fold_one_input(checkpoint: str, input_json: Path, out_root: Path,
     started = time.time()
     infer_main(configs)
 
-    moved = publish(work, out_root)
+    moved = publish(work, out_root, input_json.stem)
     print(f"{input_json.stem}: {moved} structures in "
           f"{(time.time() - started) / 60:.1f} min")
     return 0
 
 
-def publish(work: Path, out_root: Path) -> int:
-    """Lift the CIFs -- and their confidence summaries -- out of the dump.
+def publish(work: Path, out_root: Path, name: str) -> int:
+    """Lift one complex's CIFs -- and their confidence summaries -- out of the dump.
+
+        <out_root>/<name>/structures/<name>_sample_<rank>.cif
+        <out_root>/<name>/confidence/<name>_summary_confidence_sample_<rank>.json
 
     The confidence JSONs travel with the structures because the scorer needs
     them for the `protenix_*` columns, and `ranking_score` in particular is
     what `sorted_by_ranking_score` ranks on. Left in `_work` they are
     effectively lost: the scorer reads the published layout, not the dump.
     """
-    structures = out_root / "structures"
+    target = complex_dir(out_root, name)
+    structures = target / "structures"
     structures.mkdir(parents=True, exist_ok=True)
     moved = 0
     for cif in work.rglob("*.cif"):
@@ -220,7 +251,7 @@ def publish(work: Path, out_root: Path) -> int:
         moved += 1
     summaries = list(work.rglob("*_summary_confidence_sample_*.json"))
     if summaries:
-        confidence = out_root / "confidence"
+        confidence = target / "confidence"
         confidence.mkdir(parents=True, exist_ok=True)
         for summary in summaries:
             shutil.copy2(summary, confidence / summary.name)
@@ -285,10 +316,9 @@ class RefoldWorkflow(RayTaskWorkflow):
 
     def task_specs(self) -> list[TaskSpec]:
         args = self.args
-        structures = self.out_root / "structures"
         specs, self._skipped = [], []
         for input_json in self.inputs:
-            if already_folded(structures, input_json.stem):
+            if already_folded(self.out_root, input_json.stem):
                 self._skipped.append(input_json.stem)
                 continue
             specs.append(TaskSpec(
@@ -352,13 +382,13 @@ class RefoldWorkflow(RayTaskWorkflow):
         report |= {
             "step": self.step,
             "checkpoint": str(self.args.checkpoint),
-            "n_structures": len(list((self.out_root / "structures").glob("*.cif"))),
+            "n_structures": len(published_cifs(self.out_root)),
         }
         return report
 
     def after_tasks(self, results, report) -> None:
-        print(f"structures : {report['n_structures']} cif in "
-              f"{self.out_root / 'structures'}", flush=True)
+        print(f"structures : {report['n_structures']} cif under "
+              f"{self.out_root}/<complex>/structures/", flush=True)
         if report["n_failed"]:
             print("rerun the same command to retry the failures -- the "
                   "complexes already folded cost nothing.", flush=True)

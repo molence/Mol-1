@@ -5,7 +5,7 @@
       --eval-csv /mnt/shared_storage/datasets/representative_ab/eval.csv \
       --cif-dir  /mnt/shared_storage/datasets/representative_ab/cifs \
       --msa-root /mnt/shared_storage/datasets/boltzgen/msa/all \
-      --out-dir  /mnt/shared_storage/mol1/inference_cfg/eval
+      --out-dir  /mnt/shared_storage/mol1/inference/eval_cfg
 
 The structure/MSA work lives in `dfutils.eval` and
 `structure_processing.antibody` so it is reusable; this file is only the

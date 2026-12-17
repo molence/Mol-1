@@ -149,13 +149,77 @@ class TestResolveStep:
         assert eval_fold.resolve_step("/cache/mol-1-base.pt") == "mol-1-base"
 
 
+def _fold_output(out_root, name, n_samples=2, confidence=True):
+    """A complex's published output, as `publish()` lays it out."""
+    structures = out_root / name / "structures"
+    structures.mkdir(parents=True)
+    for rank in range(n_samples):
+        (structures / f"{name}_sample_{rank}.cif").write_text("")
+    if confidence:
+        conf = out_root / name / "confidence"
+        conf.mkdir(parents=True)
+        for rank in range(n_samples):
+            (conf / f"{name}_summary_confidence_sample_{rank}.json").write_text("{}")
+
+
+class TestLayout:
+    """One directory per complex:
+
+        <step>/9HVW/structures/9HVW_sample_0.cif
+        <step>/9HVW/confidence/9HVW_summary_confidence_sample_0.json
+    """
+
+    def test_publish_groups_a_complex_under_its_own_name(self, tmp_path):
+        work = tmp_path / "_work" / "9HVW" / "seed_101" / "predictions"
+        work.mkdir(parents=True)
+        (work / "9HVW_sample_0.cif").write_text("")
+        (work / "9HVW_sample_1.cif").write_text("")
+        (work / "9HVW_summary_confidence_sample_0.json").write_text("{}")
+
+        moved = eval_fold.publish(work, tmp_path, "9HVW")
+
+        assert moved == 2
+        assert sorted(p.name for p in (tmp_path / "9HVW" / "structures").iterdir()) == [
+            "9HVW_sample_0.cif", "9HVW_sample_1.cif"]
+        assert [p.name for p in (tmp_path / "9HVW" / "confidence").iterdir()] == [
+            "9HVW_summary_confidence_sample_0.json"]
+
+    def test_no_confidence_directory_when_there_are_no_summaries(self, tmp_path):
+        work = tmp_path / "_work" / "9HVW"
+        work.mkdir(parents=True)
+        (work / "9HVW_sample_0.cif").write_text("")
+
+        eval_fold.publish(work, tmp_path, "9HVW")
+        assert not (tmp_path / "9HVW" / "confidence").exists()
+
+    def test_published_cifs_spans_complexes_but_skips_the_dump(self, tmp_path):
+        _fold_output(tmp_path, "9HVW", n_samples=2)
+        _fold_output(tmp_path, "9I1Q", n_samples=3)
+        # The raw dump holds CIFs of its own; counting them doubles every total.
+        dump = tmp_path / "_work" / "structures"
+        dump.mkdir(parents=True)
+        (dump / "9HVW_sample_0.cif").write_text("")
+
+        found = eval_fold.published_cifs(tmp_path)
+        assert len(found) == 5
+        assert all("_work" not in p.parts for p in found)
+
+    def test_complex_dir_is_one_place_to_look(self, tmp_path):
+        assert eval_fold.complex_dir(tmp_path, "9HVW") == tmp_path / "9HVW"
+
+
 class TestAlreadyFolded:
     def test_a_complex_with_a_structure_is_skipped(self, tmp_path):
-        (tmp_path / "9ABC_sample_0.cif").write_text("")
+        _fold_output(tmp_path, "9ABC")
         assert eval_fold.already_folded(tmp_path, "9ABC")
         assert not eval_fold.already_folded(tmp_path, "9DEF")
 
     def test_a_prefix_is_not_a_match(self, tmp_path):
         # "9AB" must not be considered done because "9ABC" was folded.
-        (tmp_path / "9ABC_sample_0.cif").write_text("")
+        _fold_output(tmp_path, "9ABC")
         assert not eval_fold.already_folded(tmp_path, "9AB")
+
+    def test_an_empty_complex_directory_is_not_done(self, tmp_path):
+        # A task that died after mkdir but before publishing must be retried.
+        (tmp_path / "9ABC" / "structures").mkdir(parents=True)
+        assert not eval_fold.already_folded(tmp_path, "9ABC")

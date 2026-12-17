@@ -122,7 +122,7 @@ python3 scripts/prepare_refold_inputs.py \
   --eval-csv /mnt/shared_storage/datasets/representative_ab/eval.csv \
   --cif-dir  /mnt/shared_storage/datasets/representative_ab/cifs \
   --msa-root /mnt/shared_storage/datasets/boltzgen/msa/all \
-  --out-dir  /mnt/shared_storage/mol1/inference_cfg/eval
+  --out-dir  /mnt/shared_storage/mol1/inference/eval_cfg
 ```
 
 Consults **two** MSA stores: the per-PDB deposition store (`--msa-root`)
@@ -189,7 +189,7 @@ task holding one GPU, and Ray spreads those across the cluster.
 ```bash
 python3 scripts/eval_fold.py --seeds 101 \
   --checkpoint /mnt/shared_storage/runs/mol1-sft/00000534_design-abselector/checkpoints/1999.pt \
-  --input /mnt/shared_storage/mol1/inference_cfg/eval \
+  --input /mnt/shared_storage/mol1/inference/eval_cfg \
   --output-dir /mnt/shared_storage/runs/mol1-sft/00000534_design-abselector
 ```
 
@@ -208,12 +208,12 @@ entries that will OOM:
 ```bash
 python3 - <<'EOF'
 import json, csv
-r = json.load(open('/mnt/shared_storage/mol1/inference_cfg/eval/msa_coverage.json'))
+r = json.load(open('/mnt/shared_storage/mol1/inference/eval_cfg/msa_coverage.json'))
 big = set(r['entries_over_3000_tokens'])
 with open('/tmp/foldable.csv', 'w', newline='') as f:
     w = csv.DictWriter(f, ['pdb_id', 'path', 'n_tokens']); w.writeheader()
     w.writerows({'pdb_id': p, 'n_tokens': v['n_tokens'],
-                 'path': f'/mnt/shared_storage/mol1/inference_cfg/eval/{p}.json'}
+                 'path': f'/mnt/shared_storage/mol1/inference/eval_cfg/{p}.json'}
                 for p, v in sorted(r['sizes'].items()) if p not in big)
 EOF
 python3 scripts/eval_fold.py --input /tmp/foldable.csv ...   # 110 of 133
@@ -251,12 +251,24 @@ refold something, delete its structures.
 Output:
 
 ```
-<output_dir>/folding/<step>/structures/<name>_sample_<rank>.cif
-<output_dir>/folding/<step>/confidence/<name>_summary_confidence_*.json
-<output_dir>/folding/<step>/fold_report.json          counts + every failure
-<output_dir>/folding/<step>/submit_manifest.json      the submission id
-<output_dir>/folding/<step>/results.csv               step 4
+<output_dir>/folding/<step>/
+  9HVW/
+    structures/9HVW_sample_<rank>.cif
+    confidence/9HVW_summary_confidence_sample_<rank>.json
+  9I1Q/
+    structures/ ...
+    confidence/ ...
+  fold_report.json          counts + every failure
+  submit_manifest.json      the submission id
+  results.csv               step 4
 ```
+
+**One directory per complex.** A complex is the unit of everything here: it
+is folded by one task, it succeeds or fails on its own, and it is refolded
+on its own — so it is the unit its outputs are grouped by. `9HVW/` holds
+everything 9HVW produced. Two flat directories shared by 133 complexes made
+"what did 9HVW produce?" a filename-prefix search across 665 files, and made
+"delete this one and refold it" a `rm` with a glob.
 
 The step comes from the checkpoint filename, so `1999.pt` lands in
 `folding/1999/` and a non-numeric stem is kept as-is -- the released baseline
@@ -403,7 +415,8 @@ count:
 
 ```bash
 D=/mnt/shared_storage/runs/mol1-sft/00000534_design-abselector/folding/1999
-ls $D/structures/*.cif | wc -l
+ls -d $D/9*/ | wc -l            # complexes done
+ls $D/9*/structures/*.cif | wc -l   # structures written
 ```
 
 The outcome of every task -- including each failure's own output tail --
@@ -483,7 +496,7 @@ folded through the identical path. Same command, different checkpoint:
 ```bash
 python3 scripts/eval_fold.py --seeds 101 \
   --checkpoint /mnt/shared_storage/.cache/mol1/checkpoint/mol-1-base.pt \
-  --input /mnt/shared_storage/mol1/inference_cfg/eval \
+  --input /mnt/shared_storage/mol1/inference/eval_cfg \
   --output-dir /mnt/shared_storage/runs/mol1-sft/00000534_design-abselector
 ```
 
@@ -574,7 +587,7 @@ than a gap.
 
 Inference writes `<name>_summary_confidence_sample_<rank>.json` beside each
 structure in the dump. `eval_fold.py` lifts those into
-`<step-dir>/confidence/` alongside `structures/`, and the scorer reads them
+`<step-dir>/<name>/confidence/` alongside that complex's `structures/`, and the scorer reads them
 back to fill `protenix_ranking_score`, `protenix_iptm`, `protenix_ptm` and
 `protenix_plddt`. Without that directory those columns come out **empty** and
 `lddt/complex/plddt.rank1` in §5 cannot be computed at all -- `ranking_score`
@@ -590,8 +603,10 @@ To backfill a run folded before this existed, the dump still has them:
 
 ```bash
 D=/mnt/shared_storage/runs/mol1-sft/00000534_design-abselector/folding/1999
-mkdir -p $D/confidence
-find $D/_work -name "*_summary_confidence_sample_*.json" -exec cp -n {} $D/confidence/ \;
+for f in $D/_work/*/**/*_summary_confidence_sample_*.json(N); do
+  n=${${f#$D/_work/}%%/*}
+  mkdir -p $D/$n/confidence && cp -n $f $D/$n/confidence/
+done
 ```
 
 CPU-only, runs on the head node -- no cluster, no GPU. Budget roughly a
