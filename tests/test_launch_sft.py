@@ -460,11 +460,17 @@ class TestSubmit:
         generates its own per-submission id. Overloading the xid as Ray's id
         made resubmitting a run, which is the whole point of passing one,
         fail as a duplicate submission.
+
+        RayJobSpec no longer carries a submission_id field at all, so the
+        mistake is now unrepresentable; the xid rides in metadata instead.
         """
+        from dfutils.launch.rayjob import RayJobSpec, cli_command
+
         submit = _load_submit()
         spec, _ = sft.build_spec(_args(run_name="00000306_lora-r16"))
         job = submit.ray_spec(_args(), spec, "00000306_lora-r16")
-        assert job.submission_id is None
+        assert "submission_id" not in RayJobSpec.__dataclass_fields__
+        assert "--submission-id" not in cli_command(job, "http://127.0.0.1:8265")
         assert job.metadata["run_name"] == "00000306_lora-r16"
 
     def test_resume_from_xid_reuses_that_runs_identity(self, capsys):
@@ -537,11 +543,18 @@ class TestSubmit:
 
     def test_ray_job_claims_no_gpu_for_the_driver(self):
         """The GPUs belong to the Ray Train workers. A driver holding one
-        deadlocks a single-GPU cluster against its own workers."""
+        deadlocks a single-GPU cluster against its own workers.
+
+        RayJobSpec has no entrypoint_num_gpus field, so the driver cannot ask
+        for one; the check is that nothing reintroduces the flag.
+        """
+        from dfutils.launch.rayjob import RayJobSpec, cli_command
+
         submit = _load_submit()
         spec, _ = sft.build_spec(_args())
         job = submit.ray_spec(_args(), spec, "sft-1")
-        assert job.entrypoint_num_gpus is None
+        assert "entrypoint_num_gpus" not in RayJobSpec.__dataclass_fields__
+        assert "--entrypoint-num-gpus" not in cli_command(job, "http://127.0.0.1:8265")
 
     def test_ray_job_ships_the_env_and_excludes_the_git_directory(self):
         submit = _load_submit()

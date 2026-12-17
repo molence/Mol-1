@@ -40,7 +40,7 @@ from dfutils.launch import package_dirs  # noqa: E402
 from dfutils.launch.anyscale import job_config  # noqa: E402
 from dfutils.launch.anyscale import submit as submit_anyscale  # noqa: E402
 from dfutils.launch.rayjob import DEFAULT_EXCLUDES, RayJobSpec  # noqa: E402
-from dfutils.launch.rayjob import submit as submit_ray  # noqa: E402
+from dfutils.launch.rayjob import submit_job as submit_ray  # noqa: E402
 from dfutils.versioning import mint_id  # noqa: E402
 from mol.launch.sft import (  # noqa: E402
     add_common_args, build_spec, check_biotite_pin)
